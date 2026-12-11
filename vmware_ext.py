@@ -76,6 +76,23 @@ def vmrest_cfg_path() -> Path | None:
 # 自动拉起状态：避免每次请求都探测端口。0=未知/需探测，1=已确认在跑，-1=本次会话已尝试且失败
 _VMREST_AUTOSTART = {"state": 0, "pid": None, "attempted": False}
 
+# 只有这些方法的重试是天然幂等的。POST /vms 是克隆，超时后重试会造出两台 VM；
+# PUT/DELETE 虽在 HTTP 语义上幂等，但服务端崩溃时机未知时同样可能留下半成品，
+# 因此这里一律不自动重试写操作，交给调用方核实状态后再决定。
+_RETRY_SAFE_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
+
+
+def _no_request_was_sent(exc) -> bool:
+    """能否确定请求根本没送达服务端。只有连接被拒 / DNS 失败可以确定。"""
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, ConnectionRefusedError):
+        return True
+    text = f"{exc} {reason}".lower()
+    return ("refused" in text or "10061" in text
+            or "getaddrinfo failed" in text or "name or service not known" in text)
+
 
 def maybe_start_vmrest(port: int, timeout: float = 6.0) -> dict:
     """
@@ -145,10 +162,11 @@ def _scalar(s: str):
         return "" if s.lower() in ("''", '""') else None
     if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
         return s[1:-1]
-    # 数字（含负数、小数）
-    if re.fullmatch(r"-?\d+", s):
+    # 数字（含负数、小数）。带前导零的串（如 007、00:0C 的编号、08 月份）
+    # 往往是标识符而非数量，转成 int 会丢信息，保留原字符串。
+    if re.fullmatch(r"-?(0|[1-9]\d*)", s):
         return int(s)
-    if re.fullmatch(r"-?\d+\.\d+", s):
+    if re.fullmatch(r"-?(0|[1-9]\d*)\.\d+", s):
         return float(s)
     return s
 
@@ -423,9 +441,22 @@ class VMwareRest:
         self.timeout = timeout
         self.base = f"http://{self.host}:{self.port}/api"
 
-    def request(self, method: str, path: str, body=None) -> dict:
+    def request(self, method: str, path: str, body=None,
+                autostart: bool = True) -> dict:
+        """发一个 REST 请求。
+
+        autostart=True（默认）：连接失败时尝试拉起 vmrest.exe 后重试一次，适合实际业务调用。
+        autostart=False：纯探测（如 vm_capabilities），连不上立即返回，不启动服务、不等待。
+        """
         import urllib.request
         import urllib.error
+
+        # path 的后段可能来自用户传入的 vm_id / folder_id。原样拼进 URL 时，
+        # '../'、'?'、'#' 等会改变实际请求的端点，必须在这里统一挡住。
+        if (not isinstance(path, str) or not path.startswith("/")
+                or any(ch in path for ch in ("?", "#", "\\", "\x00", "\r", "\n"))
+                or any(seg in ("..", ".") for seg in path.split("/"))):
+            return {"ok": False, "error": f"非法 REST 路径：{path!r}"}
 
         url = self.base + path
         data = None
@@ -462,6 +493,17 @@ class VMwareRest:
                         "（VMware 服务端缺陷）——请用 vm_hardware/chipset query 或 vm_get 复核实际值，"
                         "不要盲目重试；若服务卡住，重启 vmrest.exe 即可恢复。")
                 return {"ok": False, "error": f"REST 连接被重置（{ename}: {e}）。{hint}"}
+            # 连不上：纯探测模式立即返回，不触发自动拉起（避免能力探测卡 6 秒）
+            if not autostart:
+                return {"ok": False, "error": f"REST 不可用（探测模式）：{ename}: {e}"}
+            # 写操作只有在"能确定请求没送达"时才可安全重试。超时 / 未知网络错误
+            # 时服务端可能已经执行完毕，自动重试会克隆出第二台 VM 或重复删网卡。
+            method_u = method.upper()
+            if method_u not in _RETRY_SAFE_METHODS and not _no_request_was_sent(e):
+                hint = (f"{method_u} 是写操作，且失败（{ename}: {e}）无法确定请求是否已送达服务端；"
+                        "为避免重复执行（例如重复克隆虚拟机），未自动重试。"
+                        "请先用对应的 query/list 核实实际状态，确认未生效后再手动重试。")
+                return {"ok": False, "error": hint, "retry_skipped": True}
             # 连不上：尝试自动拉起服务后重试一次
             started = maybe_start_vmrest(self.port, timeout=6.0)
             if started.get("ok"):
@@ -495,6 +537,12 @@ class VMwareRest:
     def vm_delete(self, vm_id: str): return self.request("DELETE", f"/vms/{vm_id}")
     def vm_update(self, vm_id: str, cpu: int | None = None, memory_mb: int | None = None):
         # 官方 VMParameter schema：{"processors": 8, "memory": 8192}（扁平，非嵌套 cpu 对象）
+        if cpu is not None and cpu <= 0:
+            return {"ok": False, "error": "CPU 数必须 > 0"}
+        if memory_mb is not None and memory_mb <= 0:
+            return {"ok": False, "error": "内存 MB 必须 > 0"}
+        if cpu is None and memory_mb is None:
+            return {"ok": False, "error": "vm update 需指定 cpu 或 memory_mb 至少一个"}
         settings = {}
         if cpu is not None:
             settings["processors"] = cpu
@@ -526,9 +574,27 @@ class VMwareRest:
     def network_list(self): return self.request("GET", "/vmnet")
     def portforward_list(self, vmnet: str):
         return self.request("GET", f"/vmnet/{vmnet}/portforward")
+    @staticmethod
+    def _port(value, what: str) -> int:
+        """端口 0/65536 会生成无效 URL，直接给出可读错误而不是让 vmrest 报 500。"""
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{what} 必须是 1~65535 的整数：{value!r}")
+        if not 1 <= n <= 65535:
+            raise ValueError(f"{what} 必须在 1~65535：{n}")
+        return n
+
     def portforward_set(self, vmnet: str, protocol: str, port: int,
                         guest_ip: str, guest_port: int):
-        return self.request("PUT", f"/vmnet/{vmnet}/portforward/{protocol}/{port}",
-                            {"guestIp": guest_ip, "guestPort": guest_port})
+        proto = str(protocol or "").lower()
+        if proto not in ("tcp", "udp"):
+            raise ValueError(f"protocol 只能是 tcp 或 udp：{protocol!r}")
+        p, gp = self._port(port, "port"), self._port(guest_port, "guest_port")
+        return self.request("PUT", f"/vmnet/{vmnet}/portforward/{proto}/{p}",
+                            {"guestIp": guest_ip, "guestPort": gp})
     def portforward_delete(self, vmnet: str, protocol: str, port: int):
-        return self.request("DELETE", f"/vmnet/{vmnet}/portforward/{protocol}/{port}")
+        proto = str(protocol or "").lower()
+        if proto not in ("tcp", "udp"):
+            raise ValueError(f"protocol 只能是 tcp 或 udp：{protocol!r}")
+        return self.request("DELETE", f"/vmnet/{vmnet}/portforward/{proto}/{self._port(port, 'port')}")

@@ -256,13 +256,14 @@ TOOLS = [
     },
     {
         "name": "vm_clean",
-        "description": "清理 out/ 里过期的任务结果文件，释放共享盘空间。只清超过保留期且不在最近 N 个内的 .done/.txt，不碰 in/ 和 run/。",
+        "description": "清理 out/ 里过期的任务结果文件，释放共享盘空间。只清超过保留期且不在最近 N 个内的 .done/.txt，不碰 in/ 和 run/。真正删除前需先预览再传 confirm=true；dry_run 只列出不删除。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "hours": {"type": "number", "description": "清理多少小时前的，默认 24", "default": 24},
                 "keep": {"type": "integer", "description": "保留最近 N 个任务，默认 20", "default": 20},
                 "dry_run": {"type": "boolean", "description": "只列出不删除", "default": False},
+                "confirm": {"type": "boolean", "description": "真正删除需传 true；不传只返回预览", "default": False},
             },
         },
     },
@@ -585,12 +586,14 @@ def _safe_cut(s: str) -> str:
 
 def _clip(text: str, job: str | None = None) -> str:
     """限制单条返回的正文长度：留头 + 留尾，中间省略，并给出取全文的正确方法。"""
-    if len(text) <= MAX_TEXT:
+    limit = max(200, MAX_TEXT)  # 防御：直接改模块变量或非法配置时也不能切出负片段
+    if len(text) <= limit:
         return text
-    head_n = int(MAX_TEXT * 0.7)
-    tail_n = int(MAX_TEXT * 0.2)
+    head_n = int(limit * 0.7)
+    tail_n = int(limit * 0.2)
     head = _safe_cut(text[:head_n])
-    omitted = len(text) - head_n - tail_n
+    # 用 len(head) 而非 head_n：_safe_cut 可能回退一个转义符，计数要跟实际保留量一致
+    omitted = len(text) - len(head) - tail_n
     hint = f"\n\n...（中间省略 {omitted} 字符，原文共 {len(text)} 字符）..."
     if job:
         # vm_result 自己也有同样的上限，不能再误导说"调它取全文"——要看报错用 tail，
@@ -647,6 +650,25 @@ _TYPE_CHECKS = {
 _TYPE_LABEL = {"string": "字符串", "integer": "整数", "number": "数字",
                "boolean": "布尔值 true/false", "array": "数组", "object": "对象"}
 
+# 计数/序号/坐标/超时类参数不接受负数。Python 负切片语义会让 limit=-1 变成
+# "除最后一个外的全部"（曾真实返回 380 条）、head/tail 负数会切出意外片段，
+# 端口/序号负数则会拼出非法命令。统一在这里拦下，给出明确提示。
+_NONNEG_KEYS = {
+    "limit", "head", "tail", "index", "port", "host_port", "guest_port",
+    "pid", "count", "size_mb", "size_gb", "cores", "threads", "x", "y",
+    "button", "cpu", "memory_mb", "timeout", "delay", "hours", "keep",
+}
+
+# 数值上限：没有上限时，delay=1e9 会让 time.sleep 卡住 MCP 进程到永久，
+# timeout=1e9 会让 wait 的 deadline 永不到达。二者都是用户/AI 可传入的参数，
+# 必须设一个宽松但实际的上限。timeout 3600s（1 小时）足够任何合法长操作；
+# delay 10s/字符已极端超出正常输入速度。
+_MAX_KEYS = {"timeout": 3600, "delay": 10}
+
+# 端口上限：0 是"未提供"哨兵（由下游按需校验），但 >65535 一定非法，
+# 早拦住可避免拼接出无效 REST URL / vmrun 参数。
+_PORT_KEYS = {"port", "host_port", "guest_port"}
+
 
 def _build_defaults() -> dict:
     """从 TOOLS 抽取 {工具: {可选参数: default}}，作为运行时注入的单一真相源。"""
@@ -680,11 +702,42 @@ def apply_config_defaults(cfg) -> None:
         val = cfg[key]
         for tool, param in targets:
             t = next((x for x in TOOLS if x["name"] == tool), None)
-            if t and param in t["inputSchema"].get("properties", {}):
-                t["inputSchema"]["properties"][param]["default"] = val
-    # 截断上限也可由配置调节（日志场景可调大），所有引用 MAX_TEXT 的地方自动生效
+            spec = t["inputSchema"].get("properties", {}).get(param) if t else None
+            if not spec:
+                continue
+            # 配置值要写进 tools/list 暴露给 AI，必须和运行时校验一致：
+            # 曾实测 default_timeout=-5 / type_delay='fast' 被原样注入，AI 没传参
+            # 却收到"参数需要数字/不能为负"。非法值只提示、不污染 schema。
+            want = spec.get("type")
+            check = _TYPE_CHECKS.get(want)
+            reasons = []
+            if check and not check(val):
+                reasons.append(f"需要{_TYPE_LABEL.get(want, want)}，实际 {type(val).__name__}")
+            if (want in ("integer", "number") and isinstance(val, (int, float))
+                    and not isinstance(val, bool)):
+                import math
+                if not math.isfinite(val):
+                    reasons.append("必须是有限数值")
+            if (param in _NONNEG_KEYS and isinstance(val, (int, float))
+                    and not isinstance(val, bool) and val < 0):
+                reasons.append("不能为负数")
+            if (param in _MAX_KEYS and isinstance(val, (int, float))
+                    and not isinstance(val, bool) and val > _MAX_KEYS[param]):
+                reasons.append(f"不能超过 {_MAX_KEYS[param]}")
+            if reasons:
+                print(f"[vm_mcp] 配置项 {key}={val!r} 对 {tool}/{param} 无效"
+                      f"（{'、'.join(reasons)}），保留默认值 {spec.get('default')!r}",
+                      file=sys.stderr)
+                continue
+            spec["default"] = val
+    # 截断上限也可由配置调节（日志场景可调大），所有引用 MAX_TEXT 的地方自动生效。
+    # 必须设下限：负数会让 _clip 的 head_n/tail_n 为负，切出畸形正文和错误的省略计数。
     if cfg.get("mcp_max_text"):
-        MAX_TEXT = int(cfg["mcp_max_text"])
+        try:
+            want = int(cfg["mcp_max_text"])
+        except (TypeError, ValueError):
+            want = 18000
+        MAX_TEXT = max(200, want)  # 太小连提示都放不下，200 是可用下限
     _DEFAULTS = _build_defaults()
 
 
@@ -694,6 +747,10 @@ _DEFAULTS = _build_defaults()
 
 def call_tool(vm: VM, name: str, args: dict) -> dict:
     try:
+        # name 必须是字符串：传 list/dict 会让 _REQUIRED.get(name) 抛
+        # "unhashable type" 并把 traceback 泄漏给客户端（曾真实复现）。
+        if not isinstance(name, str) or not name.strip():
+            return _text("工具名 name 必须是非空字符串", True)
         missing = [k for k in _REQUIRED.get(name, [])
                    if k not in args or args[k] is None or args[k] == ""]
         if missing:
@@ -736,6 +793,13 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                 got = type(args[key]).__name__
                 return _text(f"{name} 参数 {key} 需要{_TYPE_LABEL.get(want, want)}，"
                              f"实际收到 {got}（值：{raw!r}）", True)
+            if key in _NONNEG_KEYS and args[key] < 0:
+                return _text(f"{name} 参数 {key} 不能为负数（收到 {args[key]}）", True)
+            if key in _MAX_KEYS and args[key] > _MAX_KEYS[key]:
+                return _text(f"{name} 参数 {key} 不能超过 {_MAX_KEYS[key]}（收到 {args[key]}）；"
+                             f"过大会让进程长时间无响应", True)
+            if key in _PORT_KEYS and args[key] > 65535:
+                return _text(f"{name} 参数 {key} 不能大于 65535（收到 {args[key]}）", True)
 
         # enum 校验前置：vm_power(action="on") 这类立即给出合法值列表，少一轮试错
         for key, allowed in _SCHEMA_ENUMS.get(name, {}).items():
@@ -830,9 +894,20 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             return _text(json.dumps(r, ensure_ascii=False, indent=2), not r["ok"])
 
         if name == "vm_clean":
-            r = vm.clean(hours=args.get("hours", 24), keep=args.get("keep", 20),
-                         dry_run=args.get("dry_run", False))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2))
+            dry = args.get("dry_run", False)
+            hours, keep = args.get("hours", 24), args.get("keep", 20)
+            if not dry and not args.get("confirm", False):
+                # 与其他破坏性工具一致：先预览。hours=0/keep=0 可一次删光结果，
+                # 不能让 AI 一句调用就无声删除历史排查证据。
+                would = (f"清理 out/ 中超过 {hours} 小时且不在最近 {keep} 个内的任务结果文件"
+                         f"（.done/.txt）")
+                return _text(json.dumps(
+                    {"ok": False, "preview": True, "would_do": would,
+                     "message": f"[预览] {would}\n"
+                                f"确认请传 confirm=true；只想看清单可传 dry_run=true。"},
+                    ensure_ascii=False, indent=2), False)
+            r = vm.clean(hours=hours, keep=keep, dry_run=dry)
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
 
         if name == "vm_snapshot":
             act = args["action"]
@@ -958,8 +1033,10 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             act = args.get("action", "status")
             if act == "status":
                 h = vm.http_config(vm.cfg)
+                # token 是明文凭据，绝不回给 MCP 客户端；只告诉它是否已设置。
+                public = {k: v for k, v in (h or {}).items() if k != "token"}
                 r = {"configured": bool(h), "alive": vm.http_alive() if h else False,
-                     **(h or {})}
+                     "token_set": bool(h and h.get("token")), **public}
             elif act == "install":
                 r = vm.http_install()
             elif act == "stop":
@@ -1006,7 +1083,9 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
 
         if name == "vm_lifecycle":
-            act = args["action"]
+            # 统一小写再判断：下游 vmware_ext 全部 .lower()，若这里大小写敏感，
+            # 传 'CLONE' 之类会绕过预览闸门直接执行破坏性操作。
+            act = str(args["action"]).strip().lower()
             c = args.get("confirm", False)
             needs_confirm = act in ("clone", "create", "upgrade")
             if needs_confirm and not c:
@@ -1033,7 +1112,10 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
 
         if name == "vm_hardware":
-            group, act = args["group"], args["action"]
+            # 与 vmcore.hardware 一致地归一化大小写：避免 'QUERY' 被误判为写操作、
+            # 或自定义大小写组合绕过只读判断。
+            group = str(args["group"]).strip()
+            act = str(args["action"]).strip().lower()
             c = args.get("confirm", False)
             # query 类只读，不需要 confirm；其余都是写操作
             read_actions = ("query",)
@@ -1043,19 +1125,16 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                      "would_do": f"vm_hardware(group='{group}', action='{act}')",
                      "message": f"[预览] 将修改虚拟机硬件配置。确认请传 confirm=true。"},
                     ensure_ascii=False, indent=2), False)
-            # 数字类：没传的用 0，vmcore 里 int() 转换
-            kw = dict(args)
+            # 透传全量参数：schema 新增参数时无需再改这里（之前是硬编码白名单，
+            # 曾留下 `kw = dict(args)` 的死代码，且新参数会被静默丢弃）。
+            # group/action/confirm 是分派用字段，不下传给硬件实现。
             r = vm.hardware(group, act,
-                            label=args.get("label", ""), value=args.get("value", ""),
-                            count=args.get("count", 0), size_mb=args.get("size_mb", 0),
-                            cores=args.get("cores", 0), threads=args.get("threads", 0),
-                            size_gb=args.get("size_gb", 0), filepath=args.get("filepath", ""),
-                            disk_type=args.get("disk_type", 0), adapter=args.get("adapter", "scsi"),
-                            key=args.get("key", ""))
+                            **{k: v for k, v in args.items()
+                               if k not in ("group", "action", "confirm")})
             return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
 
         if name == "vm_tools_ext":
-            act, c = args["action"], args.get("confirm", False)
+            act, c = str(args["action"]).strip().lower(), args.get("confirm", False)
             if act in ("install", "upgrade") and not c:
                 return _text(json.dumps(
                     {"ok": False, "preview": True, "would_do": f"vmcli Tools {act}",
@@ -1065,7 +1144,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
 
         if name == "vm_template":
-            act, c = args["action"], args.get("confirm", False)
+            act, c = str(args["action"]).strip().lower(), args.get("confirm", False)
             if not c:
                 return _text(json.dumps(
                     {"ok": False, "preview": True,
@@ -1077,7 +1156,9 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
 
         if name == "vm_rest":
-            group, act, c = args["group"], args["action"], args.get("confirm", False)
+            group = str(args["group"]).strip()
+            act = str(args["action"]).strip().lower()
+            c = args.get("confirm", False)
             destructive = {"delete", "clone", "create", "set", "update"}
             if act in destructive and not c:
                 return _text(json.dumps(
@@ -1085,11 +1166,15 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                      "would_do": f"REST {group} {act}",
                      "message": f"[预览] 将执行 REST {group}/{act}。确认请传 confirm=true。"},
                     ensure_ascii=False, indent=2), False)
+            # update 的 0 是 schema 默认值，表示"不改"而非"设为 0"（设 0 会非法）。
+            # 转成 None，让 rest_action/vm_update 跳过该字段。
+            cpu = args.get("cpu", 0) or None
+            mem = args.get("memory_mb", 0) or None
             r = vm.rest_action(group, act,
                                vm_id=args.get("vm_id", ""), name=args.get("name", ""),
                                state=args.get("state", ""), nic_type=args.get("type", "nat"),
-                               index=args.get("index", 0), cpu=args.get("cpu", 0),
-                               memory_mb=args.get("memory_mb", 0),
+                               index=args.get("index", 0), cpu=cpu,
+                               memory_mb=mem,
                                folder_id=args.get("folder_id", ""), host_path=args.get("host_path", ""),
                                vmnet=args.get("vmnet", ""), protocol=args.get("protocol", "tcp"),
                                port=args.get("port", 0), guest_ip=args.get("guest_ip", ""),
@@ -1098,8 +1183,12 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
 
         return _text(f"未知工具：{name}", True)
 
+    except VMError as e:
+        # 业务错误（文件不存在 / 参数非法 / 闸门拒绝等）是预期情况，只返回消息：
+        # 带 traceback 既暴露内部路径、又给 AI 一堆无用的堆栈噪音。
+        return _text(f"{e}", True)
     except Exception as e:
-        # 统一兜底：任何异常都变成可读文本返回，绝不让 MCP 进程因为单个工具崩掉
+        # 真正的意外异常才附堆栈，便于定位 bug；仍不让 MCP 进程因单个工具崩掉
         return _text(f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}", True)
 
 
@@ -1124,8 +1213,11 @@ def handle(vm: VM, req: dict):
     def err(code, message):
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
 
-    # 通知（无 id）不需要响应
-    if rid is None and method and method.startswith("notifications/"):
+    # 通知（无 id）不需要响应。JSON-RPC 2.0 §4：任何不带 id 的请求都是通知，
+    # 服务端【不得】回应——不只是 notifications/ 前缀的方法。此前无 id 的
+    # tools/list 会错误地回一个 id:null 响应，严格客户端会当协议违规。
+    # 注意用 "id" not in req 而非 rid is None：显式 "id": null 仍按请求回应。
+    if "id" not in req:
         return None
 
     if method == "initialize":
@@ -1168,9 +1260,11 @@ def serve(vm: VM):
     except Exception:
         pass
 
-    def emit(out):
+    def emit(out) -> bool:
+        """写一条响应。客户端提前关闭管道时返回 False，通知主循环干净退出，
+        而不是让 BrokenPipeError 冒泡到 main() 刷一屏 stack trace。"""
         if out is None:
-            return
+            return True
         try:
             line = json.dumps(out, ensure_ascii=False)
         except Exception as e:
@@ -1179,8 +1273,12 @@ def serve(vm: VM):
                                "error": {"code": -32603,
                                          "message": f"响应序列化失败：{type(e).__name__}: {e}"}},
                               ensure_ascii=False)
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+            return True
+        except (BrokenPipeError, OSError):
+            return False
 
     # 逐行读但限制单行长度：readline(limit) 最多读 limit 个字符。
     # 若读满且没有换行，说明这一行超长，先把剩余部分读到换行丢弃，再回一个错误——
@@ -1194,10 +1292,11 @@ def serve(vm: VM):
                 tail = sys.stdin.readline(MAX_STDIN_LINE)
                 if not tail or tail.endswith("\n"):
                     break
-            emit({"jsonrpc": "2.0", "id": None,
-                  "error": {"code": -32600,
-                            "message": f"请求行超过 {MAX_STDIN_LINE} 字符上限，已丢弃；"
-                                       f"请分批传入大脚本或用 vm_put 上传文件"}})
+            if not emit({"jsonrpc": "2.0", "id": None,
+                         "error": {"code": -32600,
+                                   "message": f"请求行超过 {MAX_STDIN_LINE} 字符上限，已丢弃；"
+                                              f"请分批传入大脚本或用 vm_put 上传文件"}}):
+                break
             continue
 
         line = raw.strip()
@@ -1231,7 +1330,8 @@ def serve(vm: VM):
                     out = {"jsonrpc": "2.0", "id": req.get("id") if isinstance(req, dict) else None,
                            "error": {"code": -32603,
                                      "message": f"内部错误：{type(e).__name__}: {e}"}}
-        emit(out)
+        if not emit(out):
+            break  # 客户端已断开，停止读循环；main() 的 finally 会正常 close()。
 
 
 def main():
@@ -1243,8 +1343,19 @@ def main():
         serve(vm)
     except KeyboardInterrupt:
         pass
+    except (BrokenPipeError, ConnectionResetError):
+        # 客户端在响应写出前就断开；stdio 场景属正常终止，不刷栈。
+        pass
     finally:
         vm.close()
+        # Python 退出时会再次 flush stdout；若管道已断会打印 "Exception ignored"。
+        # 把 stdout 指向 /dev/null，让最后的 flush 静默成功。
+        try:
+            import os
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

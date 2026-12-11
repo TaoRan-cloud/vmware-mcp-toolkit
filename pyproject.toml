@@ -18,4 +18,5 @@ build-backend = "setuptools.build_meta"
 py-modules = ["vmcore", "vmctl", "vm_mcp", "vmware_ext"]
 
 [tool.setuptools.package-data]
-"*" = ["config.json", "guest/*.ps1", "guest/*.cmd", "guest/*.a"]
+# 真实 config.json 含客户机凭据，绝不打包/提交；只分发脱敏模板。
+"*" = ["config.example.json", "guest/*.ps1", "guest/*.cmd"]

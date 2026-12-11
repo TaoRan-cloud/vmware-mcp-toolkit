@@ -64,7 +64,7 @@ direct 用 UNC 路径 `\\vmware-host\Shared Folders\D\v\` 访问共享目录
 
 ## 三、一次性准备
 
-1. **虚拟机开启 VNC**，端口 5900，设一个密码（自行设置）。
+1. **虚拟机开启 VNC**，端口 5900，设一个密码（本机是 `ww`）。
 2. **确认共享目录已映射**：主机 `D:\` → 客户机 `Z:`。
    验证：客户机里 `Test-Path Z:\D\` 返回 `True`。
 3. **确认客户机 PowerShell 可用**（Windows 自带，无需额外安装）。
@@ -107,7 +107,7 @@ python vmctl.py shot
 --- ok=True exit=0 mode=agent job=j20261210_111944_903 1.01s
 === job: j20261210_111944_903 | start: 2026-12-10 11:18:43 ===
 2026-12-10 11:18:43
-<你的虚拟机>
+TrainingVM
 === exit: 0 | end: 2026-12-10 11:18:43 ===
 ```
 
@@ -249,7 +249,7 @@ variable set、device）**不传 `confirm` 时只返回预览**，不实际操�
 |---|---|
 | `vm_capabilities` | 探测 vmcli.exe 路径 / vmrest 是否可用。**用新工具前先调它** |
 | `vm_list` | 列出本机所有 VM（扫描常见目录 + vmrun 运行中 + 可选 REST），含名称/vmx 路径/是否运行 |
-| `vm_use` | 切换后续工具的目标 VM（按名称或 vmx 路径，支持目录名如 `<你的虚拟机>`），仅本会话，不改 config.json |
+| `vm_use` | 切换后续工具的目标 VM（按名称或 vmx 路径，支持目录名如 `TrainingVM`），仅本会话，不改 config.json |
 | `vm_lifecycle` | `clone` 克隆 / `create` 新建 / `upgrade` 升级硬件格式（破坏性，需 `confirm=true`） |
 | `vm_hardware` | 硬件配置，按 `group`/`action` 分派（见下表），写操作需 `confirm=true` |
 | `vm_tools_ext` | VMware Tools `query`/`install`/`upgrade`（vmcli，比 vmrun 版更完整） |
@@ -274,7 +274,7 @@ variable set、device）**不传 `confirm` 时只返回预览**，不实际操�
 
 ```bat
 python vmctl.py vmlist                  :: 列出所有 VM
-python vmctl.py vmuse <你的虚拟机>        :: 按名称/目录名切换
+python vmctl.py vmuse TrainingVM        :: 按名称/目录名切换
 python vmctl.py hw chipset query        :: 后续命令都作用于新目标
 ```
 
@@ -291,7 +291,7 @@ vmrest 服务默认没启动、没配凭据。**不配也完全不影响**前面
    依次输入用户名、密码、确认密码。密码复杂度：8–12 位、大小写字母+数字+特殊字符各至少一个。
    成功后写入 `%USERPROFILE%\vmrest.cfg`（密码为 bcrypt 哈希）。
    - 自动化场景可用 Git Bash 自带的 `winpty.dll` C API 驱动伪终端完成配置；
-     实测有效（按你设置的用户名填写）。
+     实测有效（本项目当前凭据用户名 `vmmcp`，写入 v3.0 开发机）。
 2. 启动服务：**通常无需手动做**。已配置 `vmrest.cfg` 时，首次调用 REST 工具会
    **自动后台拉起** vmrest.exe（脱离父进程，会话结束不被清理），等待端口就绪后继续请求；
    返回结果带 `autostarted: true` 表示本次为自动拉起。如需禁用自动拉起，
@@ -356,7 +356,7 @@ python -m unittest discover -s tests -v
 | `share.agent_launcher` | 启动代理的命令 |
 | `share.guest_root_unc` | 直连通道用的 UNC 共享路径（vmrun 独立 session 里 Z: 不可见） |
 | `guest.user/password` | 客户机管理员凭据，填了就启用 direct 直连通道（推荐） |
-| `http.host/port/path/token/timeout` | **HTTP 备用通道**参数（默认 `192.168.<网段>.<客户机IP>:8080/vmmcp/`），用 `vmctl http install` 部署 |
+| `http.host/port/path/token/timeout` | **HTTP 备用通道**参数（默认 `192.168.169.128:8080/vmmcp/`），用 `vmctl http install` 部署 |
 | `prefer_direct` | true 时优先走直连，失败自动降级 agent/http/vnc |
 | `type_delay` | 每字符输入间隔，默认 0.012 秒 |
 | `launch_retries` | VNC 触发失败重试次数 |
@@ -969,7 +969,7 @@ D:\v\                    共享盘运行时目录（自动创建）
     （克隆 POST /api/vms `{name,parentId}`、电源 PUT body 为 JSON 字符串），
     已用 mock 测试锁定端点与 body，修掉"电源 body 少引号"的真实 bug
   - 多 VM 支持：`vm_list`（扫描 + vmrun + REST）/ `vm_use`（名称/文件名/目录名模糊匹配），
-    只改内存 `cfg['vmx']` 不落盘；实测切换到 <另一台虚拟机> 机后 chipset query 返回 4 vcpu/4096MB（原机 8/8192）
+    只改内存 `cfg['vmx']` 不落盘；实测切换到 zabbix 机后 chipset query 返回 4 vcpu/4096MB（原机 8/8192）
   - 新增工具：`vm_capabilities` / `vm_list` / `vm_use` / `vm_lifecycle` /
     `vm_hardware`（chipset/disk/nic/share/serial/sata/nvme/vprobes/config）/ `vm_tools_ext` /
     `vm_template` / `vm_rest`；写操作统一先预览、`confirm=true` 才执行
@@ -999,8 +999,217 @@ D:\v\                    共享盘运行时目录（自动创建）
   - **`vm_list` 去重合并**：REST 记录改为按 vmx 路径归一化合并，不再用 `rest:id` 单列
     （同机不重复、补上 id）；实测从 2 台变为 4 台（REST 独有的 2 台加进来）
   - **`vm_use` 支持 REST VM**：去掉 source 白名单，REST 返回的真实 vmx 路径可直接切换；
-    实测切到 <第三台虚拟机> 读到 6 vcpu/12288MB
+    实测切到 Intouch Platform 读到 6 vcpu/12288MB
   - **401/403 凭据错误**单独提示检查 `VMREST_USERNAME/VMREST_PASSWORD`
   - **`vm_list(all)` 不再静默忽略 REST 失败**：失败时结果带 `rest_error` 且 hint 说明 REST 源未纳入
   - 测试 11 → **17 项**（新增自动拉起重试/无凭据不重试/401 提示/合并去重/
     REST 失败暴露/vm_use REST 路径）；工具数仍 36、版本 3.0.0，schema 未变，无需重新信任
+
+- **2026-12-12（第十七轮·安全与参数传递修复）**
+  - **打包凭据泄露**：`pyproject.toml` 的 package-data 原本包含真实 `config.json`
+    （含客户机密码 / HTTP token），改为只打包脱敏的 `config.example.json`，
+    并在配置里注明"真实 config.json 绝不打包/提交"
+  - **硬件参数全量透传**：`vm_hardware` 分派里去掉 `kw = dict(args)` 死代码，
+    改为把 schema 全部参数（除 group/action/confirm）透传给 `vm.hardware()`，
+    schema 以后新增参数不再被硬编码白名单静默丢弃
+  - **布尔字符串误判**：`vmcore._as_bool()` 统一解析布尔值；CLI 或直接调用传
+    `"false"`/`"0"`/`"no"` 时不再被 `bool("false")==True` 误判为开启
+    （影响 nic/share/serial/sata/nvme/vprobes 的 present/enabled 等开关）
+  - **`vm_rest vm update` 零值保护**：schema 默认 0 表示"不改"而非"设为 0"，
+    分发时转成 None；`vm_update` 增加 CPU/内存必须 > 0 且至少给一项的校验，
+    避免发出非法请求（设 CPU=0）
+  - 测试 17 → **22 项**；工具数仍 36、版本 3.0.0，schema 未变，无需重新信任 MCP
+
+### 第五轮加固（安全 + 健壮性，schema 未变）
+
+  - **confirm 闸门大小写绕过（安全修复）**：`vm_rest` 的破坏性动作集合原本用小写
+    比较但未归一化 action，传 `DELETE`/`CLONE` 等大写形式会绕过预览直接执行删除/克隆。
+    现统一 `lower()` 后再判断（`vm_lifecycle`/`vm_hardware`/`vm_tools_ext`/`vm_template`
+    及 CLI `hw`/`restx` 同样处理）。传大写也会先返回预览，须 confirm=true 才执行。
+  - **补齐 `config.example.json`**：打包配置与文档都引用该脱敏模板，但文件此前缺失。
+    现提供完整模板（密码/token 留空、附 `_ENV` 环境变量说明），首次使用可复制为 config.json。
+  - **能力探测不再误拉起服务**：`vm_capabilities` 传 `autostart=False`，vmrest 未启动时
+    立即返回而非阻塞 6 秒等待自动拉起；业务调用仍保留自动拉起能力。
+  - **`vm_list` 扫描深度限制**：原注释写"深度 3"但代码用 `rglob` 全深度递归，大盘上会
+    走进快照/备份目录拖慢查询、捞到陈旧 vmx 副本。改为 `os.walk` + 深度剪枝。
+  - **MCP stdio 断开不再刷栈**：客户端提前关闭管道时，`emit()` 捕获 BrokenPipe/OSError
+    并干净退出；`main()` 兜底重定向 stdout 到 devnull，消除退出时的 "Exception ignored"。
+  - 测试 22 → **28 项**（新增 6 项加固回归）；工具数仍 36、版本 3.0.0，schema 未变，无需重新信任 MCP
+
+### 第六轮加固（JSON-RPC 协议合规 + 参数边界）
+
+  - **通知语义合规**：JSON-RPC 2.0 规定任何不带 `id` 的请求都是通知、服务端不得回应。
+    此前只有 `notifications/` 前缀的被静默，无 id 的 `tools/list` 会错误回一个 `id:null`
+    响应（严格客户端会判协议违规）。现改为 `id` 字段不存在即返回 None；显式 `"id":null`
+    仍按请求正常回应。
+  - **name 类型校验**：`tools/call` 的 name 传 list/dict 时，`_REQUIRED.get(name)` 抛
+    `unhashable type` 并把 traceback 泄漏给客户端（已实测复现）。现在分发前校验 name
+    是非空字符串，返回友好错误。
+  - **负数参数拦截**：计数/序号/坐标/超时类参数（limit/head/tail/index/port/pid/count/
+    timeout 等）传负数曾被静默接受——`vm_history(limit=-1)` 实际返回全部 380 条
+    （Python 负切片语义）。现统一前置校验，负数给出明确提示。
+  - **mcp_max_text 边界**：配置为负数会让 `_clip` 算出负 head/tail，产生"省略 100/共 100
+    字符"却仍残留正文的畸形输出。现配置注入与 `_clip` 都加 200 下限；顺手修正
+    `_safe_cut` 回退转义符后省略计数差 1 的问题。
+  - **guest 脚本退出码勘查（未改）**：`r.ps1`/`http_server.ps1` 里 `if (-not $?)`
+    跟在管道后，检查的是 Out-File/Out-String 而非脚本本身，理论上会漏报非终止错误。
+    但实测 `-ErrorAction SilentlyContinue` 同样会递增 `$Error.Count`，改用错误计数会把
+    大量正常诊断脚本误判为失败——属行为回归，故保持原语义不动，仅记录。
+  - 测试 28 → **33 项**（新增 5 项协议/边界回归）；工具数仍 36、版本 3.0.0，schema 未变
+
+### 第七轮加固（路径穿越安全 + 错误输出）
+
+  - **put/submit 路径穿越（安全修复）**：实测 `vm_put(name='../escaped.txt')` 会把主机文件
+    写到共享 in/ 目录之外；`VM.submit(name=...)` 同样可穿越。新增 `VM._safe_child_name()`
+    统一校验——拒绝绝对路径、正斜杠/反斜杠、盘符与冒号（NTFS 备用数据流）、`..`、
+    NUL 等控制字符，只放行单个文件名。`put` 与 `submit` 均接入。
+  - **业务错误不再泄漏堆栈**：`call_tool` 兜底原对所有异常都拼 `traceback.format_exc`，
+    导致 VMError（文件不存在/参数非法等预期错误）也把内部路径和堆栈返回给 AI。现单独
+    捕获 VMError 只返回消息；仅真意外异常附堆栈。
+  - **batch 逐条退出码勘查（未改）**：顺序 batch 的单条结果继承整体脚本 exit_code，
+    中间命令失败但末尾成功时会被标 ok=True。修它需改 guest 脚本的 `$?` 捕获时机，
+    属行为变更、风险大于收益，保持不动并记录。
+  - 测试 33 → **37 项**（新增 4 项安全/错误输出回归）；工具数仍 36、版本 3.0.0，schema 未变
+
+### 第八轮加固（REST 幂等性 + 原子投递 + 注入防护）
+
+  - **写操作不再盲目重试（幂等性）**：`VMwareRest.request()` 原对 TimeoutError/URLError
+    一律自动拉起并重试。实测 `POST /api/vms`（克隆）在服务端已处理、仅响应超时时会
+    再发一次，克隆出两台 VM。现只有 GET/HEAD/OPTIONS，或能确定请求根本没送达
+    （连接被拒/DNS 失败）时才重试；写操作结果未知时返回 `retry_skipped` 和明确提示，
+    要求先 query/list 核实实际状态。连接重置的旧有提示保留。
+  - **submit 原子投递**：`VM.submit()` 原来直接写 `in/<job>.ps1`，而客户机 `agent.ps1`
+    每 2 秒扫描 `in/*.ps1` 并立即搬走执行——大脚本写到一半就可能被拾取，执行到半截
+    报语法错误。现先写同目录 `.tmp`，再 `os.replace` 原子发布；写入失败时清理临时文件。
+  - **REST 路径 / ID 注入防护**：`vm_id` 原样拼进 URL，传 `1/../network` 可改变实际
+    请求端点。新增 `VMwareRest.request()` 路径校验（拒绝 `?`、`#`、`\`、`.`/`..` 段）
+    与 `VM._safe_rest_id()` 资源 ID 校验（在文件名规则之外再挡 URL 元字符）。
+  - **result 任务前缀校验**：`result('../secret')` 曾 glob 到 out/ 之外的文件，再拼回
+    out/ 读不到内容却返回一个假 job，误导排查。现复用文件名校验，只接受简单前缀。
+  - 测试 37 → **45 项**（新增 8 项回归）；工具数仍 36、版本 3.0.0，schema 未变
+
+### 第九轮加固（报告新鲜度 + 脚本转义 + batch 中止）
+
+  - **setup_tools 不再读旧报告**：`tools_report.json` 是共享盘上的固定文件，原实现每次
+    执行后无条件回读它——`verify`/`list`/`unmap` 或执行失败的调用会拿到上一次 setup 的
+    `tool_count`/`verified`，看起来像本次成功。现记录执行前的 mtime，只有报告在本次
+    执行中被更新才采用；否则返回 `stale_report=true` 且不采用旧统计。
+  - **PowerShell 字面量转义**：`tools_relative`/`launcher_name` 以及 autostart 的路径值
+    原来用 `'...'` 直接拼进脚本，值里含单引号会截断脚本甚至注入。新增 `VM._ps_literal()`
+    统一把内部单引号翻倍。
+  - **batch stop_on_error 真正生效**：旧实现只是把结果砍成 `results[:1]`，第一条成功、
+    后面失败时用户看不到失败命令的任何输出。现在生成脚本在每条命令后加
+    `if (-not $?) { throw '__VM_BATCH_STOP__' }`（PowerShell 5.1 实测 throw 会传播到
+    r.ps1 的 catch 并记为 exit=1），主机按最后一个输出标记定位失败命令，保留到它为止、
+    把已通过的前序命令标回成功。通道层失败（非命令失败）则保留全部输出便于定位。
+  - 测试 45 → **51 项**（新增 6 项回归）；工具数仍 36、版本 3.0.0，schema 未变
+
+### 第十轮加固（HTTP 通道凭据与配置校验）
+
+  - **HTTP token 不再回给客户端**：`vm_http(action='status')` 原来把 `http_config()` 的
+    全部字段（含明文 `token`）合并进 MCP 响应；`http_install()` 返回的 `config` 同样含
+    token。现在两者都移除 `token`，只给 `token_set` 布尔值；CLI 输出也脱敏并提示凭据
+    在 config.json。客户机安装脚本仍能从共享盘的 http_config.json 读到真实 token。
+  - **HTTP 配置错误友好化**：`port`/`timeout` 原来是裸 `int()`/`float()`，用户改错配置
+    会抛 ValueError 并被当成意外异常回堆栈。现校验范围（port 1~65535、timeout>0）并抛
+    VMError，返回一行可读提示。
+  - **http_config.json 原子写入**：客户机安装脚本会读这个文件，改为复用原子发布助手，
+    避免读到写了一半的 token；`submit` 也统一复用同一助手。
+  - 测试 51 → **55 项**（新增 4 项回归）；工具数仍 36、版本 3.0.0，schema 未变
+
+### 第十一轮加固（默认值一致性、清理闸门、脚本原子发布）
+
+  - **配置默认值先校验再注入**：`apply_config_defaults()` 原先把 config.json 的值原样写进
+    tools/list 的 default；实测 `default_timeout=-5` / `type_delay='fast'` 会被注入成
+    -5 和 "fast"，AI 明明没传参却收到"参数需要数字/不能为负"。现在按 schema 类型、
+    非负规则与有限数值校验，非法值只打印提示并保留原默认值。
+  - **vm_clean 删除前需确认**：该工具会真正删除 out/ 下的结果文件，却没有闸门；
+    `hours=0, keep=0` 可一次删光所有排查证据。新增 `confirm` 参数（默认 false），
+    非 dry_run 且未确认只返回预览；`dry_run=true` 仍可直接列清单。
+  - **guest 脚本原子发布**：`ensure_layout()` 原来直接覆盖共享盘上的 r.ps1/agent.ps1，
+    客户机 agent 或 HTTP @trigger@ 可能恰好执行到写了一半的脚本。改为同目录临时文件 +
+    os.replace 原子发布；`_write_text_atomic` 也统一改为复用 bytes 版，避免两套实现漂移。
+  - 测试 55 → **58 项**（新增 3 项回归）；工具数仍 36、版本 3.0.0。
+    `vm_clean` 新增可选 `confirm` 参数（向后兼容，旧调用只会多收到一条预览，
+    建议客户端刷新 tools/list 缓存）。
+
+### 第十二轮加固（超时与配置错误不再抛栈）
+
+  - **`_vmrun` 超时统一处理**：`VM._vmrun()` 原来直接调用 `subprocess.run()` 且不捕获
+    `TimeoutExpired`；vmrun 卡死时 `vm_list` / 电源操作 / 克隆会把异常抛到 MCP 兜底，
+    变成一屏 traceback。现与 `_vmrun_raw()` 一致返回 `rc=-1` 和可读提示。
+  - **畸形 config.json 友好报错**：`Config.load()` 原来用裸 `json.loads()` 且不校验根类型，
+    配置写成数组或语法写错会得到 `AttributeError` / `JSONDecodeError`，在 CLI/MCP 启动阶段
+    直接刷栈。现统一抛 `VMError`，明确给出文件路径和错误原因。
+  - **CLI 数值参数补齐非负校验**：MCP 侧已拦住 `limit` / `head` / `tail` / `timeout` 等负数，
+    CLI 却仍接受 `vmctl history -n -1`、`vmctl clean --hours -1`，会触发负切片等意外行为。
+    现 `vmctl.main()` 解析后统一校验，负数直接报错退出。
+  - 测试 58 → **61 项**（新增 3 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+
+### 第十三轮加固（配置原值与批量执行边界）
+
+  - **环境变量值不再二次展开**：`Config.load()` 原先把 `VM_GUEST_PASSWORD` 等环境变量
+    注入配置后，又对整份配置做 `${ENV}` 展开。实测 `pw-${X}` 会被改成 `pw-EXPANDED`，
+    密码里含 `${...}` 就被悄悄改掉。现改为先展开 config.json 的占位符，再原样覆盖环境变量值。
+  - **并行 batch 遵守总超时**：`batch(parallel=True)` 原来对每条任务各等 `settle` 秒，
+    N 条最坏等 `N × settle`，与 run() 的"总预算"语义不一致。现共用同一个 deadline，
+    剩余预算不足立即把后续任务标为超时，不再无限延长。
+  - **batch 分隔标记随机化**：顺序 batch 原用固定 `__VM_BATCH_SPLIT_9F3A__`，
+    用户脚本原样输出这行就会被误当分隔、导致结果错位。现每批用随机标记，
+    `stop_on_error` 的中止哨兵同样随机。
+  - 测试 61 → **64 项**（新增 3 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+
+- 第十四轮优化（用户"再优化一下"）：审计文件读取边界、YAML 解析、历史日志摘要。
+  - **result head/tail 重叠**：`head=8,tail=8` 但全文只有 10 字符时，旧实现把中间段
+    重复输出（`ABCDEFGH` + `CDEFGHIJ`），且因拼接后比原文长误报 `truncated=False`。
+    现在 head+tail 覆盖全文就直接返回全文；截断标志按是否真正省略计算。
+  - **YAML 前导零失真**：vmcli query 输出的 `count: 007` 被 `_scalar` 转成 `7`，
+    版本号、盘号等标识符丢信息。现在只有无前导零的整数（`0` / `123` / `-5`）
+    才转 int，其余保留字符串；小数同理。
+  - **history 大日志内存**：原来对每条任务 `read_text()` 全文再取前两行，几十万字符
+    的日志批量回看会累积占用。现在流式只读到前两行正文就停。
+  - 测试 64 → **68 项**（新增 4 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+
+- 第十五轮优化（用户"再优化一下"）：审计 REST 路径参数的 URL 分段注入。
+  - **folder_id / vmnet / protocol 未校验**：`rest_action` 原先只校验 `vm_id`，其余
+    三个直接拼进 URL。实测 `folder_id='a/b'` 命中 `DELETE /vms/vm-1/sharedfolders/a/b`，
+    `vmnet='vmnet8/x'` 命中 `PUT /vmnet/vmnet8/x/portforward/...`，`protocol='tcp/x'`
+    多出一段，可改变实际请求端点。现在 `vm_id`/`folder_id`/`vmnet` 统一走
+    `_safe_rest_id`（拦 `/`、`..`、`?`、`#`、`%`、`*` 与控制字符），`protocol` 限定
+    tcp/udp 并转小写。修复点在 `rest_action` 入口，MCP 与 CLI 两条路同时覆盖。
+  - 测试 68 → **72 项**（新增 4 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+
+- 第十六轮优化（用户"再优化一下"）：审计硬件设置数值参数的合法性。
+  - **CPU/内存/磁盘容量接受 0/负数**：`vm_hardware` 的 chipset cpu/memory/cores/threads
+    与 disk create/extend 直接 `int()` 透传给 vmcli。schema 里这些参数 default=0 只是
+    "未提供"哨兵，但 MCP 非负校验只拦负数、0 会通过；CLI 同样。实测 `count=0`/
+    `count=-4`/`size_mb=0` 都生成了非法的 `SetVCpuCount 0` 等命令。现在在 `VM.hardware()`
+    共用入口对这 6 个 action 校验数值 > 0（非数字、None 也拒绝），参数错误优先于
+    vmcli 探测；`disk_type=0` 合法不受影响，query 类无数值参数不校验。MCP/CLI 同时覆盖。
+  - 测试 72 → **75 项**（新增 3 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+
+- 第十七轮优化（用户"再优化一下"）：审计破坏性操作参数与数值上限。
+  - **delay/timeout 无上限**：`vm_type` 的 delay 走 `time.sleep(delay)` 每字符调用，
+    timeout 走 wait 轮询 deadline。运行时校验原本只拦负数，传 `delay=1e9` 会让
+    MCP 进程 sleep 到永久、`timeout=1e9` 让等待永不超时。现加数值上限
+    （delay≤10s、timeout≤3600s），MCP 运行时校验、配置默认值注入、CLI 三处同时生效。
+    勘查确认：生命周期/快照/模板的 dest/name/snapshot 参数经 vmrun 参数列表传递
+    （shell=False）且 MCP 层有 enum/非空校验，无注入面；`vm_snapshot` 的 action
+    未做大小写归一化属一致性瑕疵（无安全影响），本轮未动。
+  - 测试 75 → **79 项**（新增 4 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+
+- 第十八轮优化（用户"再优化一下"）：审计直连超时、结果配对与端口边界。
+  - **直连通道超时不再抛栈**：`VM._vmrun_direct()` 的 `subprocess.run(timeout=...)` 原来不捕获
+    `TimeoutExpired`，客户机 PowerShell 卡在弹窗/脚本里时会把异常抛给 MCP 兜底刷一屏堆栈。
+    现与 `_vmrun` / `_vmrun_raw` 对齐，返回 `rc=-1` 和可读提示；同时兜住 `OSError`，
+    提示里不含 `-gp` 凭据。
+  - **`vm_result` 优先精确 job 与已完成结果**：旧实现按 mtime 取最新 `.done`/`.txt` 的 stem，
+    `result('j1')` 可能被更新的 `j10` 抢走；新提交的 `jB.txt`（尚无 `.done`）也会盖掉
+    已完成的 `jA`。现先按完整 job 名精确匹配，再优先选有 `.done` 的 stem，并在返回中新增
+    `complete` 标志；只有半成品 `.txt` 时明确 `exit_code=null / complete=false`。
+  - **端口 1~65535 统一收口**：`host_port/guest_port/port` 原来只拦负数，`0`（schema 的
+    "未提供"哨兵）和 `70000` 都能下发到 vmrun/vmrest，生成无效转发规则或 URL。
+    新增 `VM._safe_port()` 与 REST 侧端口校验，MCP 运行时、CLI 与共用业务入口三处同时生效；
+    `protocol` 也在 vmrun 端口转发入口归一化为 tcp/udp。
+  - 测试 79 → **88 项**（新增 9 项回归）；工具数仍 36、版本 3.0.0。
+    `vm_result` 返回新增 `complete` 字段（向后兼容，旧客户端忽略即可）。

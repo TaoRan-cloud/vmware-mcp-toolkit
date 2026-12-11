@@ -363,9 +363,14 @@ def cmd_http(vm: VM, a):
         if not h:
             emit({"ok": False, "error": "未配置 http 通道"}, a.json)
             return 2
-        h = dict(h); h["alive"] = vm.http_alive()
+        h = dict(h)
+        token_set = bool(h.get("token"))
+        h.pop("token", None)  # 凭据只在 config.json 里，不输出到终端/日志
+        h["token_set"] = token_set
+        h["alive"] = vm.http_alive()
         emit(h, a.json, f"HTTP 通道 {h['host']}:{h['port']} "
-             + ("在线" if h["alive"] else "离线（vmctl http install 部署）"))
+             + ("在线" if h["alive"] else "离线（vmctl http install 部署）")
+             + "（token 见 config.json）")
         return 0 if h["alive"] else 2
     if act == "install":
         r = vm.http_install()
@@ -475,8 +480,8 @@ def cmd_hw(vm: VM, a):
     # 数字参数收集
     nums = {k: getattr(a, k, 0) for k in
             ("count", "size_mb", "cores", "threads", "size_gb", "disk_type")}
-    # 未传 --confirm 时只预览，与 MCP 一致
-    if not a.confirm and a.action not in ("query",):
+    # 未传 --confirm 时只预览，与 MCP 一致（大小写归一化，防 QUERY 误判）
+    if not a.confirm and str(a.action).strip().lower() not in ("query",):
         would = f"hw {a.group} {a.action}"
         emit({"ok": False, "preview": True, "would_do": would,
               "message": f"[预览] 将修改虚拟机硬件配置。加 --confirm 执行。"}, a.json)
@@ -526,7 +531,8 @@ def cmd_tpl(vm: VM, a):
 
 def cmd_restx(vm: VM, a):
     """REST：python vmctl.py restx <group> <action> [选项] [--confirm]"""
-    if a.action in ("delete", "clone", "create", "set", "update") and not a.confirm:
+    act = str(a.action).strip().lower()
+    if act in ("delete", "clone", "create", "set", "update") and not a.confirm:
         emit({"ok": False, "preview": True,
               "message": f"[预览] REST {a.group}/{a.action}。加 --confirm 执行。"}, a.json)
         return 0
@@ -838,9 +844,31 @@ def build_parser():
     return p
 
 
+# MCP 侧已对计数/序号/坐标/超时做非负校验；CLI 走同一套业务函数，
+# 不能让 --tail -1 / --hours -1 绕过校验产生负切片等意外行为。
+_CLI_NONNEG = (
+    "limit", "head", "tail", "hours", "keep", "x", "y", "button", "pid",
+    "host_port", "guest_port", "port", "index", "cpu", "memory", "retries",
+    "timeout", "delay", "count", "size_mb", "cores", "threads", "size_gb",
+    "disk_type",
+)
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
+        for key in _CLI_NONNEG:
+            val = getattr(args, key, None)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if val < 0:
+                    raise VMError(f"参数 {key} 不能为负数（收到 {val}）")
+                # 与 MCP 侧一致的上限：delay/timeout 过大会让进程长时间无响应
+                # （delay 走 time.sleep，timeout 走 wait 的 deadline）。
+                cap = {"timeout": 3600, "delay": 10}.get(key)
+                if cap is not None and val > cap:
+                    raise VMError(f"参数 {key} 不能超过 {cap}（收到 {val}）")
+                if key in ("port", "host_port", "guest_port") and val > 65535:
+                    raise VMError(f"参数 {key} 不能大于 65535（收到 {val}）")
         cfg = Config.load(args.config)
         # --verbose 只在顶层定义；子命令里重申的 --verbose 走 SUPPRESS 不会覆盖它
         vm = VM(cfg, verbose=getattr(args, "verbose", False))
