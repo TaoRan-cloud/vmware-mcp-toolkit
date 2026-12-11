@@ -373,6 +373,7 @@ config.json 里的密码字段支持两种"外部注入"，**环境变量优先�
 | `VM_GUEST_PASSWORD` | `guest.password` |
 | `VM_VNC_PASSWORD` | `vnc.password` |
 | `VM_VMX_PATH` | `vmx` |
+| `VM_MCP_CONFIG` | MCP 服务端改读指定配置文件（CI/全新 clone 无 `config.json` 时用 `config.example.json`） |
 
 也可以在任何字符串值里写 `${环境变量名}` 占位符，加载时自动展开。
 
@@ -1211,5 +1212,10 @@ D:\v\                    共享盘运行时目录（自动创建）
     "未提供"哨兵）和 `70000` 都能下发到 vmrun/vmrest，生成无效转发规则或 URL。
     新增 `VM._safe_port()` 与 REST 侧端口校验，MCP 运行时、CLI 与共用业务入口三处同时生效；
     `protocol` 也在 vmrun 端口转发入口归一化为 tcp/udp。
+  - **全新 clone 也能跑测试**：子进程测试原先依赖项目目录里的真实 `config.json`，
+    GitHub 仓库按安全约定不含该文件，clone 后直接 `python -m unittest discover -s tests`
+    会有 4 error / 1 failure。现 `vm_mcp` 支持 `VM_MCP_CONFIG` 指定替代配置，测试用
+    `config.example.json` 的临时副本启动子进程；真机配置与凭据完全不参与测试。
   - 测试 79 → **88 项**（新增 9 项回归）；工具数仍 36、版本 3.0.0。
     `vm_result` 返回新增 `complete` 字段（向后兼容，旧客户端忽略即可）。
+    本轮已同步推送到 GitHub `TaoRan-cloud/vmware-mcp-toolkit`。
