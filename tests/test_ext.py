@@ -4,6 +4,7 @@ vmware_ext / vm_mcp 回归测试（零依赖，标准库 unittest）
 
 运行：python -m unittest discover -s tests -v
 """
+import atexit
 import json
 import os
 import re
@@ -15,6 +16,28 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+
+def _mcp_test_env():
+    """给子进程用的隔离配置：全新 clone 无 config.json 时测试同样能跑。
+
+    config.example.json 是脱敏模板；把它复制到临时目录并通过 VM_MCP_CONFIG 注入，
+    既不依赖真实凭据，也不会在测试期间改动项目目录里的 config.json。
+    """
+    global _MCP_TEST_ENV
+    if "_MCP_TEST_ENV" in globals():
+        return _MCP_TEST_ENV
+    td = tempfile.mkdtemp(prefix="vmware-mcp-tests-")
+    atexit.register(lambda: __import__("shutil").rmtree(td, ignore_errors=True))
+    cfg = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8-sig"))
+    cfg["share"]["host_root"] = td
+    p = Path(td) / "config.json"
+    p.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+    env = os.environ.copy()
+    env["VM_MCP_CONFIG"] = str(p)
+    _MCP_TEST_ENV = env
+    return env
+
 
 import vmware_ext
 import vm_mcp
@@ -225,7 +248,8 @@ class TestMCPProtocol(unittest.TestCase):
     def setUp(self):
         self.p = subprocess.Popen(
             [sys.executable, str(ROOT / "vm_mcp.py")],
-            cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=str(ROOT), env=_mcp_test_env(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1)
 
     def tearDown(self):
@@ -436,7 +460,8 @@ class TestHardening(unittest.TestCase):
         # 客户端读到 initialize 响应就关闭 stdin：服务端应干净退出，stderr 无 Traceback
         p = subprocess.Popen(
             [sys.executable, str(ROOT / "vm_mcp.py")],
-            cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=str(ROOT), env=_mcp_test_env(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1)
         msg = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
                "params": {"protocolVersion": "2024-11-05"}}
@@ -550,7 +575,8 @@ class TestProtocolCompliance(unittest.TestCase):
         # JSON-RPC 2.0: 任何无 id 的请求都是通知，服务端不得回应。
         p = subprocess.Popen(
             [sys.executable, str(ROOT / "vm_mcp.py")],
-            cwd=str(ROOT), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            cwd=str(ROOT), env=_mcp_test_env(),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, bufsize=1)
         try:
             # 先发一个通知（无 id），再发一个有 id 的 ping；若通知被错误回应，
@@ -568,7 +594,7 @@ class TestProtocolCompliance(unittest.TestCase):
 
     def test_vmerror_has_no_traceback(self):
         # 用真实构造的 VM，put 指向不存在的文件抛 VMError（业务错误），不应带 traceback
-        vm = VM(Config.load())
+        vm = VM(Config.load(str(ROOT / "config.example.json")))
         r = vm_mcp.call_tool(vm, "vm_put", {"local_path": "Z:\\no\\such\\file.txt"})
         text = r["content"][0]["text"]
         self.assertIn("文件不存在", text)

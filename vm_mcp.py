@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
 import sys
 import traceback
@@ -1335,7 +1336,9 @@ def serve(vm: VM):
 
 
 def main():
-    cfg = Config.load()
+    # VM_MCP_CONFIG 可指定替代配置：CI / 全新 clone 没有含凭据的 config.json 时
+    # 仍可用 config.example.json 启动，不必把测试配置写进项目目录。
+    cfg = Config.load(os.environ.get("VM_MCP_CONFIG") or None)
     # 启动时用 config.json 的真实值改写 schema default，让 tools/list 与运行时一致
     apply_config_defaults(cfg)
     vm = VM(cfg)
@@ -1351,7 +1354,6 @@ def main():
         # Python 退出时会再次 flush stdout；若管道已断会打印 "Exception ignored"。
         # 把 stdout 指向 /dev/null，让最后的 flush 静默成功。
         try:
-            import os
             devnull = os.open(os.devnull, os.O_WRONLY)
             os.dup2(devnull, sys.stdout.fileno())
         except Exception:
