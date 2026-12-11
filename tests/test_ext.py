@@ -1336,5 +1336,96 @@ class TestRoundEighteen(unittest.TestCase):
         self.assertIn("不能大于 65535", err.getvalue())
 
 
+class TestRoundNineteen(unittest.TestCase):
+    """共用入口数值边界、batch 选项冲突、REST 端口配置：第十九轮回归。"""
+
+    def _vm(self, td):
+        root = Path(td) / "share"
+        for d in ("in", "run", "out", "debug"):
+            (root / d).mkdir(parents=True)
+        vm = VM.__new__(VM)
+        vm.cfg = {"share": {"host_root": str(root), "guest_root": "Z:\\v"},
+                  "vmx": "", "guest": {"user": "u", "password": "p"}}
+        vm.share = vm.cfg["share"]
+        vm.host_root = root
+        vm.in_dir = root / "in"
+        vm.run_dir = root / "run"
+        vm.out_dir = root / "out"
+        vm.debug_dir = root / "debug"
+        vm.verbose = False
+        vm._published = {}
+        return vm, root
+
+    def test_history_result_reject_negative_at_core(self):
+        with tempfile.TemporaryDirectory() as td:
+            vm, _ = self._vm(td)
+            (vm.out_dir / "j1.done").write_text("0", encoding="utf-8")
+            (vm.out_dir / "j1.txt").write_text("ABCD", encoding="utf-8")
+            for fn, kw in ((vm.history, {"limit": -1}),
+                           (vm.history, {"limit": 1.9}),
+                           (vm.result, {"job": "j1", "head": -2}),
+                           (vm.result, {"job": "j1", "tail": -2})):
+                with self.subTest(fn=fn.__name__, kw=kw), self.assertRaises(VMError):
+                    fn(**kw)
+
+    def test_clean_rejects_negative_and_nan_without_deleting(self):
+        with tempfile.TemporaryDirectory() as td:
+            vm, _ = self._vm(td)
+            done = vm.out_dir / "old.done"
+            done.write_text("0", encoding="utf-8")
+            os.utime(done, (1, 1))
+            for bad in (-1, float("nan"), float("inf")):
+                with self.subTest(hours=bad), self.assertRaises(VMError):
+                    vm.clean(hours=bad, keep=0)
+            with self.assertRaises(VMError):
+                vm.clean(hours=1, keep=-1)
+            self.assertTrue(done.is_file(), "参数校验失败时绝不能删文件")
+
+    def test_guest_kill_rejects_zero_pid(self):
+        with tempfile.TemporaryDirectory() as td:
+            vm, _ = self._vm(td)
+            for bad in (0, -1):
+                with self.subTest(pid=bad), self.assertRaises(VMError):
+                    vm.guest_kill(bad, confirm=True)
+
+    def test_batch_parallel_conflicts_with_stop_on_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            vm, _ = self._vm(td)
+            with self.assertRaises(VMError) as ctx:
+                vm.batch(["'a'"], parallel=True, stop_on_error=True)
+            self.assertIn("不能同时使用", str(ctx.exception))
+
+    def test_rest_port_env_validation(self):
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"VMREST_PORT": "abc"}):
+            with self.assertRaises(ValueError):
+                vmware_ext.find_vmrest_port()
+        with mock.patch.dict(os.environ, {"VMREST_PORT": "70000"}):
+            with self.assertRaises(ValueError):
+                vmware_ext.find_vmrest_port()
+        with mock.patch.dict(os.environ, {"VMREST_PORT": "8899"}):
+            self.assertEqual(vmware_ext.find_vmrest_port(), 8899)
+        with self.assertRaises(ValueError):
+            vmware_ext.VMwareRest(port=70000)
+
+    def test_vm_rest_reports_config_error_without_traceback(self):
+        from unittest import mock
+        vm = VM.__new__(VM)
+        vm.cfg, vm.verbose = {}, False
+        with mock.patch.dict(os.environ, {"VMREST_PORT": "oops"}):
+            r = vm_mcp.call_tool(vm, "vm_capabilities", {})
+        text = r["content"][0]["text"]
+        self.assertIn("REST 配置错误", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_mcp_zero_pid_is_friendly(self):
+        vm = VM.__new__(VM)
+        vm.cfg, vm.verbose = {}, False
+        r = vm_mcp.call_tool(vm, "vm_process", {"action": "kill", "pid": 0})
+        text = r["content"][0]["text"]
+        self.assertIn("pid 必须大于 0", text)
+        self.assertNotIn("Traceback", text)
+
+
 if __name__ == "__main__":
     unittest.main()

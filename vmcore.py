@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import glob as _glob
 import json
+import math
 import os
 import re
 import secrets
@@ -248,6 +249,29 @@ class VM:
         if any(c in v for c in ("?", "#", "%", "*")):
             raise VMError(f"{what} 含 URL 特殊字符：{value!r}")
         return v
+
+    @staticmethod
+    def _nonneg(value, what: str, *, integer: bool = False):
+        """共用入口的数值边界：MCP/CLI 已校验，但直接调用 core 的代码同样要受保护。
+
+        负数会让切片语义反转（history(-1) 变成"除最后一条外全部"），
+        clean(hours=-1) 会把截止日期算到未来从而清光结果；NaN/无穷也会产生
+        难以解释的行为。这里统一转成 VMError，避免把脏值传到业务层。
+        """
+        if isinstance(value, bool):
+            raise VMError(f"{what} 必须是数字，不能是布尔值")
+        # int(1.9) 会静默截断成 1；计数类参数不该悄悄改变用户意图。
+        if integer and isinstance(value, float) and not value.is_integer():
+            raise VMError(f"{what} 必须是整数：{value!r}")
+        try:
+            num = int(value) if integer else float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise VMError(f"{what} 必须是{'整数' if integer else '数字'}：{value!r}")
+        if not math.isfinite(num):
+            raise VMError(f"{what} 必须是有限数值：{value!r}")
+        if num < 0:
+            raise VMError(f"{what} 不能为负数：{num}")
+        return num
 
     @staticmethod
     def _safe_port(value, what: str = "port") -> int:
@@ -1283,6 +1307,7 @@ class VM:
     # ======================================================================
     def history(self, limit: int = 10) -> dict:
         """列出最近完成的任务。按 .done 的修改时间倒序，不读大段输出。"""
+        limit = self._nonneg(limit, "limit", integer=True)
         self.ensure_layout()
         rows = []
         for done in self.out_dir.glob("*.done"):
@@ -1329,6 +1354,9 @@ class VM:
         是否需要进一步分段，而不是把几十万字符一次性塞进 MCP 响应。
         """
         self.ensure_layout()
+        # head/tail 走负切片会得到"除末尾 N 个外的全部"，与"取前/后 N 个字符"相反。
+        head = self._nonneg(head, "head", integer=True)
+        tail = self._nonneg(tail, "tail", integer=True)
         # job 名来自用户输入：'../secret' 会 glob 到 out/ 之外的文件，再拼回 out/
         # 读不到内容却返回一个假 job，极易误导排查。先收敛成简单前缀。
         job = self._safe_child_name(job, "job")
@@ -1382,6 +1410,8 @@ class VM:
         绝不碰 in/（可能正在排队）和 run/（可能正在执行）。
         """
         self.ensure_layout()
+        hours = self._nonneg(hours, "hours")
+        keep = self._nonneg(keep, "keep", integer=True)
         cutoff = time.time() - hours * 3600
         # 最近 keep 个 job 要保留（按 .done 时间倒序）
         recent = set()
@@ -1593,6 +1623,9 @@ class VM:
         return {"ok": r["ok"], "count": len(procs), "processes": procs, "raw": r["out"]}
 
     def guest_kill(self, pid: int, confirm: bool = False) -> dict:
+        pid = self._nonneg(pid, "pid", integer=True)
+        if pid == 0:
+            raise VMError("pid 必须大于 0（0 是 schema 的'未提供'哨兵）")
         gate = self._require_confirm(f"结束客户机进程 PID={pid}", confirm)
         if gate:
             return gate
@@ -1686,6 +1719,12 @@ class VM:
             return {"ok": True, "count": 0, "results": []}
         if not all(isinstance(c, str) for c in commands):
             raise VMError("commands 必须都是字符串")
+        if parallel and stop_on_error:
+            # 并行模式会把所有任务先投递再统一触发，任何一条都可能已经落盘执行，
+            # 无法在主机侧"遇到首个失败就阻止后续"。以前这个组合被静默忽略，
+            # 用户以为有闸门，实际全部跑了——直接拒绝比假装生效安全。
+            raise VMError("parallel=true 与 stop_on_error=true 不能同时使用；"
+                          "需要遇错即停请用默认的顺序 batch")
         timeout = timeout or self.cfg.get("default_timeout", 120)
         t0 = time.time()
 
@@ -1929,7 +1968,11 @@ class VM:
     def rest(self):
         """返回 VMwareRest 客户端（凭据可用环境变量 VMREST_USERNAME/PASSWORD 注入）。"""
         ext = self._ext_import()
-        return ext.VMwareRest()
+        try:
+            return ext.VMwareRest()
+        except ValueError as e:
+            # VMREST_PORT 等环境变量写错时给业务错误，不让 MCP 回堆栈。
+            raise VMError(f"REST 配置错误：{e}") from e
 
     # ---- 能力探测：vmcli / vmrest 是否可用 ----
     def ext_capabilities(self) -> dict:

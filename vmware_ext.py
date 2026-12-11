@@ -54,11 +54,22 @@ def find_vmcli() -> str | None:
     return _find_exe("vmcli.exe", "VMCLI_PATH")
 
 
-def find_vmrest_port(default: int = 8697) -> int:
+def safe_rest_port(value, what: str = "VMREST_PORT") -> int:
+    """REST 端口必须合法；无效环境变量不能悄悄回退，也不能拼出 http://host:70000。"""
     try:
-        return int(os.environ.get("VMREST_PORT", default))
-    except ValueError:
+        n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{what} 必须是 1~65535 的整数：{value!r}")
+    if not 1 <= n <= 65535:
+        raise ValueError(f"{what} 必须在 1~65535：{n}")
+    return n
+
+
+def find_vmrest_port(default: int = 8697) -> int:
+    raw = os.environ.get("VMREST_PORT")
+    if raw is None or str(raw).strip() == "":
         return default
+    return safe_rest_port(raw)
 
 
 def vmrest_cfg_path() -> Path | None:
@@ -435,7 +446,7 @@ class VMwareRest:
                  username: str | None = None, password: str | None = None,
                  timeout: float = 15):
         self.host = os.environ.get("VMREST_HOST", host)
-        self.port = port or find_vmrest_port()
+        self.port = find_vmrest_port() if port in (None, "", 0) else safe_rest_port(port, "port")
         self.username = username if username is not None else os.environ.get("VMREST_USERNAME", "")
         self.password = password if password is not None else os.environ.get("VMREST_PASSWORD", "")
         self.timeout = timeout
