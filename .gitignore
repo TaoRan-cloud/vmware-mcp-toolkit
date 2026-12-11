@@ -1,0 +1,13 @@
+# 真实配置含客户机凭据，切勿提交；仓库只提供 config.example.json
+config.json
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# 本地运行产物
+*.log
+.tmp/

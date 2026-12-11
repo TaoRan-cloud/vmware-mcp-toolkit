@@ -1,0 +1,50 @@
+{
+  "_说明": "虚拟机连接配置。改这里即可适配其他 Workstation 虚拟机。",
+
+  "vmx": "D:\\Virtual Machines\\Windows Server 2019 - <你的虚拟机>\\Windows Server 2019.vmx",
+
+  "vnc": {
+    "host": "127.0.0.1",
+    "port": 5900,
+    "password": "CHANGE_ME_PASSWORD"
+  },
+
+  "share": {
+    "_说明": "host_root 是主机上的共享目录；guest_root 是同一目录在客户机里的路径（Z: 映射主机 D:）。",
+    "_launcher说明": "不要用 .cmd 启动器：Z: 是网络盘，运行其中的 .cmd 会弹『打开文件-安全警告』。用 powershell -f 直接加载 .ps1 可完全绕开该警告。",
+    "host_root": "D:\\v",
+    "guest_root": "Z:\\D\\v",
+    "_guest_root_unc说明": "vmrun 直连通道(独立 session)里 Z: 映射不可见，必须用 UNC 路径访问同一共享目录。",
+    "guest_root_unc": "\\\\vmware-host\\Shared Folders\\D\\v",
+    "launcher": "powershell -ep bypass -f Z:\\D\\v\\r.ps1",
+    "agent_launcher": "powershell -ep bypass -w hidden -f Z:\\D\\v\\agent.ps1"
+  },
+
+  "guest_ip": "192.168.<网段>.<客户机IP>",
+  "host_ip": "192.168.<网段>.1",
+
+  "_guest说明": "填入客户机管理员凭据后，启用 vmrun 直连通道（最快最稳，无需VNC/共享盘轮询）。设为 null 则自动回退到共享盘+代理通道。",
+  "guest": {
+    "user": "administrator",
+    "password": "CHANGE_ME_PASSWORD"
+  },
+
+  "prefer_direct": true,
+
+  "_http说明": "可选的 HTTP 备用通道：客户机常驻 http_server.ps1 监听 8080，direct/agent/vnc 卡死时兜底。用 vmctl http install 部署。",
+  "http": {
+    "host": "192.168.<网段>.<客户机IP>",
+    "port": 8080,
+    "path": "/vmmcp/",
+    "token": "CHANGE_ME_TOKEN",
+    "timeout": 20
+  },
+
+  "type_delay": 0.012,
+  "launch_retries": 3,
+  "agent_heartbeat_seconds": 10,
+  "default_timeout": 120,
+
+  "_mcp说明": "MCP 工具的默认行为：default_timeout=vm_run/vm_exec/vm_batch 的默认超时(秒)；type_delay=vm_type 逐字符输入间隔；mcp_max_text=单条工具回复的正文上限(字符,默认18000,日志场景可调大)。这些值会同步到工具 schema 的 default，AI 看到的就是真实生效值。",
+  "mcp_max_text": 18000
+}
