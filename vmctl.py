@@ -14,6 +14,7 @@ vmctl.py — 虚拟机操作命令行
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -21,6 +22,17 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vmcore import VM, Config, VMError, VNCUnavailable
+
+
+def finite_float(value: str) -> float:
+    """argparse 类型：拒绝 NaN/Infinity，它们会让超时与延时参数行为失控。"""
+    try:
+        num = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"必须是数字：{value!r}")
+    if not math.isfinite(num):
+        raise argparse.ArgumentTypeError(f"必须是有限数值，不能是 NaN/Infinity：{value!r}")
+    return num
 
 
 def emit(obj, as_json: bool, plain: str | None = None):
@@ -624,7 +636,7 @@ def build_parser():
     s = sub.add_parser("run", help="在虚拟机里执行 PowerShell 脚本")
     s.add_argument("script", nargs="?", help="脚本路径，或 - 表示从标准输入读取")
     s.add_argument("--cmd", help="直接给一条命令（与 script 二选一）")
-    s.add_argument("--timeout", type=float, help="超时秒数")
+    s.add_argument("--timeout", type=finite_float, help="超时秒数")
     s.add_argument("--retries", type=int, help="VNC 触发重试次数")
     s.add_argument("--no-agent", action="store_true", help="禁用常驻代理通道")
     s.add_argument("--no-direct", action="store_true", help="禁用直连通道，强制走 agent/vnc")
@@ -634,7 +646,7 @@ def build_parser():
 
     s = sub.add_parser("exec", help="执行一条命令（run --cmd 的简写）")
     s.add_argument("command")
-    s.add_argument("--timeout", type=float)
+    s.add_argument("--timeout", type=finite_float)
     s.add_argument("--no-agent", action="store_true")
     s.add_argument("--no-direct", action="store_true", help="禁用直连通道")
     s.add_argument("--direct-only", action="store_true", help="只用直连通道")
@@ -646,7 +658,7 @@ def build_parser():
 
     s = sub.add_parser("type", help="向当前焦点窗口逐字符输入文字（仅 ASCII）")
     s.add_argument("text")
-    s.add_argument("--delay", type=float, help="每字符间隔秒数")
+    s.add_argument("--delay", type=finite_float, help="每字符间隔秒数")
     _add_common(s)
     s.set_defaults(func=cmd_type)
 
@@ -675,7 +687,7 @@ def build_parser():
     s = sub.add_parser("agent", help="常驻代理")
     s.add_argument("action", choices=["install", "stop", "status",
                                       "autostart", "noautostart", "autostart-status"])
-    s.add_argument("--timeout", type=float, default=30)
+    s.add_argument("--timeout", type=finite_float, default=30)
     _add_common(s)
     s.set_defaults(func=cmd_agent)
 
@@ -709,7 +721,7 @@ def build_parser():
     s.set_defaults(func=cmd_result)
 
     s = sub.add_parser("clean", help="清理过期的任务残留（只清 out/ 过期文件）")
-    s.add_argument("--hours", type=float, default=24, help="清理多少小时前的，默认 24")
+    s.add_argument("--hours", type=finite_float, default=24, help="清理多少小时前的，默认 24")
     s.add_argument("--keep", type=int, default=20, help="保留最近 N 个任务，默认 20")
     s.add_argument("--dry-run", action="store_true", help="只列出不删除")
     _add_common(s)
@@ -780,7 +792,7 @@ def build_parser():
 
     s = sub.add_parser("batch", help="批量执行多条命令（一次调用，省往返）")
     s.add_argument("commands", nargs="?", help="多条命令用分号分隔；或每行一条从 stdin 读")
-    s.add_argument("--timeout", type=float)
+    s.add_argument("--timeout", type=finite_float)
     s.add_argument("--parallel", action="store_true", help="并行提交（默认单脚本顺序执行）")
     s.add_argument("--stop-on-error", action="store_true", dest="stop_on_error")
     _add_common(s); s.set_defaults(func=cmd_batch)
