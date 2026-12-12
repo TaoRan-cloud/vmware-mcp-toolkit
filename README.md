@@ -148,7 +148,7 @@ TrainingVM
 | `vmctl.py net <动作>` | 网络：`ip`/`host-networks`/`tools`/`pf-list`/`pf-set`/`pf-del`（pf 增删改需 `--confirm`） |
 | `vmctl.py var get\|set <名> [值]` | 读/写 VM 变量（`--scope runtimeConfig\|guestEnv\|guestVar`；set 需 `--confirm`） |
 | `vmctl.py device connect\|disconnect <设备>` | 连接/断开虚拟设备（需 `--confirm`） |
-| `vmctl.py batch "命令1;命令2"` | **批量执行**（也支持每行一条从 stdin 读；`--parallel` 并行） |
+| `vmctl.py batch "命令1;命令2"` | **批量执行**（按行或分号拆，引号/反引号里的分号不会被拆开；`--parallel` 并行） |
 
 > **破坏性操作两段式**：`snapshot revert/delete`、`gx rm/rmdir/put/get/mkdir/rename`、
 > `ps kill`、`net pf-set/pf-del`、`var set`、`device connect/disconnect` 默认只返回
@@ -374,6 +374,7 @@ config.json 里的密码字段支持两种"外部注入"，**环境变量优先�
 | `VM_VNC_PASSWORD` | `vnc.password` |
 | `VM_VMX_PATH` | `vmx` |
 | `VM_MCP_CONFIG` | MCP 服务端改读指定配置文件（CI/全新 clone 无 `config.json` 时用 `config.example.json`） |
+| `VMRUN_PATH` | 指定 `vmrun.exe` 路径；未设置时按默认安装目录、PATH 依次探测 |
 
 也可以在任何字符串值里写 `${环境变量名}` 占位符，加载时自动展开。
 
@@ -1249,3 +1250,12 @@ D:\v\                    共享盘运行时目录（自动创建）
   - 测试 95 → **100 项**（新增 5 项回归）；工具数仍 36、版本 3.0.0，
     `vm_batch` 新增可选参数（向后兼容，客户端刷新 tools/list 后可见）。
     本轮已同步推送到 GitHub，远端 HEAD `05ee581`。
+
+- 第二十一轮优化（用户"再优化一下"）：审计外部程序路径探测与 CLI 命令切分。
+  - **`VMRUN_PATH` 真正生效**：`vmcore` 原先把 vmrun 路径写死在默认安装目录，VMware 装在
+    自定义位置或只加入 PATH 时会被误判为"未安装"，直连通道白白禁用；而 `vmware_ext`
+    的文档又承诺支持 `VMRUN_PATH`。现统一为 `VMRUN_PATH > 默认目录 > PATH` 探测，
+    doctor 报告也显示实际解析到的路径。
+  - **`vmctl batch` 不再拆碎引号内容**：分号切分现在跳过单/双引号内和反引号转义的分号，
+    `vmctl batch "Write-Output 'a;b'; whoami"` 不会再变成四条残缺命令。
+  - 测试 100 → **106 项**（新增 6 项回归）；工具数仍 36、版本 3.0.0，schema 未变。

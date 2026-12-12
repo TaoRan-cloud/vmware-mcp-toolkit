@@ -41,6 +41,8 @@ def _mcp_test_env():
 
 import vmware_ext
 import vm_mcp
+import vmcore
+import vmctl
 from vmcore import Config, VM, VMError
 
 
@@ -1516,6 +1518,71 @@ class TestBatchStopOnErrorExposure(unittest.TestCase):
         self.assertFalse(r.get("isError"))
         self.assertTrue(seen["stop_on_error"])
         self.assertFalse(seen["parallel"])
+
+
+class TestVmrunPathResolution(unittest.TestCase):
+    """VMRUN_PATH / PATH 探测要与 vmware_ext 的文档承诺一致。"""
+
+    def test_env_path_wins(self):
+        from unittest import mock
+        with mock.patch.object(vmcore, "VMRUN", Path("Z:/missing/vmrun.exe")), \
+                mock.patch.dict(os.environ, {"VMRUN_PATH": __file__}):
+            self.assertEqual(vmcore.find_vmrun(), Path(__file__))
+
+    def test_direct_available_uses_resolved_path(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            vmx = Path(td) / "a.vmx"
+            vmx.write_text("", encoding="utf-8")
+            vm = VM.__new__(VM)
+            vm.cfg = {"guest": {"user": "u", "password": "p"}, "vmx": str(vmx)}
+            vm.verbose = False
+            with mock.patch.object(vmcore, "VMRUN", Path("Z:/missing/vmrun.exe")), \
+                    mock.patch.dict(os.environ, {"VMRUN_PATH": __file__}):
+                self.assertTrue(vm.direct_available())
+
+    def test_vmrun_invocation_uses_resolved_path(self):
+        from unittest import mock
+        from types import SimpleNamespace
+        vm = VM.__new__(VM)
+        vm.cfg, vm.verbose = {}, False
+        with mock.patch.object(vmcore, "VMRUN", Path("Z:/missing/vmrun.exe")), \
+                mock.patch.dict(os.environ, {"VMRUN_PATH": __file__}), \
+                mock.patch.object(vmcore.subprocess, "run",
+                                  return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as run:
+            vm._vmrun("list")
+        self.assertEqual(run.call_args.args[0][0], str(Path(__file__)))
+
+
+class TestCliBatchSplit(unittest.TestCase):
+    """CLI 按分号拆命令时不能拆碎引号内的分号。"""
+
+    def test_quoted_semicolons_kept(self):
+        self.assertEqual(
+            vmctl._split_ps_commands("Get-Date; 'a;b'; whoami"),
+            ["Get-Date", "'a;b'", "whoami"])
+
+    def test_backtick_escape_kept(self):
+        self.assertEqual(
+            vmctl._split_ps_commands("'a`;b'; c"),
+            ["'a`;b'", "c"])
+
+    def test_cmd_batch_passes_split_commands(self):
+        import argparse
+        from unittest import mock
+        seen = {}
+
+        class FakeVM:
+            def batch(self, commands, **kw):
+                seen["commands"] = commands
+                return {"ok": True, "count": len(commands), "results": [],
+                        "succeeded": len(commands), "elapsed": 0.1}
+
+        a = argparse.Namespace(commands="'a;b'; whoami", timeout=None,
+                               stop_on_error=False, parallel=False, json=True)
+        with mock.patch("builtins.print"):
+            vmctl.cmd_batch(FakeVM(), a)
+        self.assertEqual(seen["commands"], ["'a;b'", "whoami"])
 
 
 if __name__ == "__main__":

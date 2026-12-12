@@ -336,12 +336,54 @@ def cmd_device(vm: VM, a):
                                           confirm=a.confirm))
 
 
+def _split_ps_commands(text: str) -> list[str]:
+    """按分号切多条命令，但保留引号内和反引号转义的分号。
+
+    旧实现直接 split(';')，`vmctl batch "Write-Output 'a;b'; whoami"` 会被切成
+    4 条残缺命令（`'a`、`b'`），在客户机里直接语法错误。PowerShell 用反引号转义，
+    这里同时照顾单/双引号与 `; 两种情形；不追求完整语法解析，只解决切分。
+    """
+    out: list[str] = []
+    buf: list[str] = []
+    quote = None
+    escaped = False
+    for ch in text:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "`":
+            buf.append(ch)
+            escaped = True
+            continue
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            continue
+        if ch == ";":
+            cmd = "".join(buf).strip()
+            if cmd:
+                out.append(cmd)
+            buf = []
+            continue
+        buf.append(ch)
+    cmd = "".join(buf).strip()
+    if cmd:
+        out.append(cmd)
+    return out
+
+
 def cmd_batch(vm: VM, a):
     if a.commands:
-        # 优先按行，其次按分号拆；PowerShell 命令里含分号的可改用 stdin 传
+        # 优先按行，其次按分号拆（避开引号内的分号）
         cmds = [ln.strip() for ln in a.commands.splitlines() if ln.strip()]
         if len(cmds) == 1 and ";" in cmds[0]:
-            cmds = [c.strip() for c in cmds[0].split(";") if c.strip()]
+            cmds = _split_ps_commands(cmds[0])
     else:
         cmds = [ln for ln in sys.stdin.read().splitlines() if ln.strip()]
     r = vm.batch(cmds, timeout=a.timeout, stop_on_error=a.stop_on_error, parallel=a.parallel)

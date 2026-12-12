@@ -47,6 +47,33 @@ DEFAULT_CONFIG = HERE / "config.json"
 GUEST_SRC = HERE / "guest"
 
 VMRUN = Path(r"C:\Program Files\VMware\VMware Workstation\vmrun.exe")
+_VMRUN_DIRS = (
+    r"C:\Program Files\VMware\VMware Workstation",
+    r"C:\Program Files (x86)\VMware\VMware Workstation",
+)
+
+
+def find_vmrun() -> Path:
+    """解析 vmrun 实际路径：VMRUN_PATH > 默认安装目录 > PATH。
+
+    旧实现把 VMRUN 写死在默认安装目录，VMware 装在自定义盘、或只把 vmrun.exe
+    加进 PATH 时，direct_available() 会误判"未安装"，整条最快通道被白白禁用，
+    而 vmware_ext 的文档又承诺了 VMRUN_PATH——两处行为不一致。
+    返回值始终是 Path；找不到时回退常量，让原有错误提示保持不变。
+    """
+    env = os.environ.get("VMRUN_PATH")
+    if env:
+        p = Path(env)
+        if p.is_file():
+            return p
+    if VMRUN.is_file():
+        return VMRUN
+    for d in _VMRUN_DIRS:
+        p = Path(d) / "vmrun.exe"
+        if p.is_file():
+            return p
+    found = shutil.which("vmrun.exe") or shutil.which("vmrun")
+    return Path(found) if found else VMRUN
 
 
 def _as_bool(v, default: bool = True) -> bool:
@@ -542,7 +569,7 @@ class VM:
         g = self.cfg.get("guest")
         return bool(
             g and g.get("user") and g.get("password")
-            and VMRUN.is_file()
+            and find_vmrun().is_file()
             and Path(self.cfg.get("vmx") or "").is_file()
         )
 
@@ -559,7 +586,7 @@ class VM:
         ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         enc = base64.b64encode(command.encode("utf-16le")).decode("ascii")
         cmd = [
-            str(VMRUN), "-T", "ws", "-gu", g["user"], "-gp", g["password"],
+            str(find_vmrun()), "-T", "ws", "-gu", g["user"], "-gp", g["password"],
             "runProgramInGuest", self.cfg["vmx"], ps,
             "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc,
         ]
@@ -1113,8 +1140,9 @@ class VM:
         vmx = self.cfg["vmx"]
         add("配置文件", Path(vmx).is_file(), vmx,
             None if Path(vmx).is_file() else "检查 config.json 里的 vmx 路径")
-        add("vmrun 程序", VMRUN.is_file(), str(VMRUN),
-            None if VMRUN.is_file() else "安装 VMware Workstation 或修正 vmrun 路径")
+        vmrun = find_vmrun()
+        add("vmrun 程序", vmrun.is_file(), str(vmrun),
+            None if vmrun.is_file() else "安装 VMware Workstation、设置 VMRUN_PATH 或把 vmrun.exe 加入 PATH")
 
         try:
             power = self.power("status").get("state")
@@ -1143,8 +1171,8 @@ class VM:
             d_detail, d_fix = f"可用（{g.get('user')}）", None
         elif not (g.get("user") and g.get("password")):
             d_detail, d_fix = "未配置 guest 凭据", "在 config.json 填 guest.user/password 启用最快通道"
-        elif not VMRUN.is_file():
-            d_detail, d_fix = "vmrun 不存在", "安装 VMware Workstation 或修正 vmrun 路径"
+        elif not vmrun.is_file():
+            d_detail, d_fix = "vmrun 不存在", "安装 VMware Workstation、设置 VMRUN_PATH 或加入 PATH"
         elif not Path(vmx_path).is_file():
             d_detail, d_fix = f"vmx 路径不存在：{vmx_path}", "修正 config.json 里的 vmx 路径"
         else:
@@ -1190,9 +1218,10 @@ class VM:
     # 电源 / 状态
     # ======================================================================
     def _vmrun(self, *args, timeout: float = 180) -> tuple[int, str]:
-        if not VMRUN.is_file():
-            raise VMError(f"找不到 vmrun：{VMRUN}")
-        cmd = [str(VMRUN), "-T", "ws", *args]
+        exe = find_vmrun()
+        if not exe.is_file():
+            raise VMError(f"找不到 vmrun：{exe}（可设置 VMRUN_PATH 或加入 PATH）")
+        cmd = [str(exe), "-T", "ws", *args]
         try:
             p = subprocess.run(cmd, capture_output=True, text=True,
                                errors="replace", timeout=timeout)
@@ -1462,9 +1491,10 @@ class VM:
         直接调用 vmrun 子命令，返回 {ok, rc, out}。
         guest=True 时自动注入 -gu/-gp 凭据（用于 fileExistsInGuest 等 GUEST OS 命令）。
         """
-        if not VMRUN.is_file():
-            raise VMError(f"找不到 vmrun：{VMRUN}")
-        cmd = [str(VMRUN), "-T", "ws"]
+        exe = find_vmrun()
+        if not exe.is_file():
+            raise VMError(f"找不到 vmrun：{exe}（可设置 VMRUN_PATH 或加入 PATH）")
+        cmd = [str(exe), "-T", "ws"]
         if guest:
             g = self.cfg.get("guest") or {}
             if not (g.get("user") and g.get("password")):
