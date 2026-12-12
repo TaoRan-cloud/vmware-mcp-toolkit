@@ -354,7 +354,7 @@ python -m unittest discover -s tests -v
 | `share.guest_root` | 同一目录在客户机的路径，默认 `Z:\D\v` |
 | `share.launcher` | 兜底触发命令，**不要改成 .cmd**（见坑 2） |
 | `share.agent_launcher` | 启动代理的命令 |
-| `share.guest_root_unc` | 直连通道用的 UNC 共享路径（vmrun 独立 session 里 Z: 不可见） |
+| `share.guest_root_unc` | 直连通道用的 UNC 共享路径（vmrun 独立 session 不继承交互用户的 Z: 映射） |
 | `guest.user/password` | 客户机管理员凭据，填了就启用 direct 直连通道（推荐） |
 | `http.host/port/path/token/timeout` | **HTTP 备用通道**参数（默认 `192.168.169.128:8080/vmmcp/`），用 `vmctl http install` 部署 |
 | `prefer_direct` | true 时优先走直连，失败自动降级 agent/http/vnc |
@@ -2196,17 +2196,46 @@ vmx 存在且虚拟机为 `stopped` 时立即返回 `power=stopped` 与明确提
 - `config.example.json` 补齐三组已实现的转发配置段（`mcp_tunnel` / `x64dbg_bridge` /
   `httpdbg_bridge`，含 UNC 路径语义说明），并有测试断言模板与代码同步；此前复制模板后
   这些功能无配置示例可循。
+- **修复 pip/wheel 分发缺文件**：`pyproject.toml` 漏了 `vmtunnel`，`vmctl`/`vm_mcp`
+  安装后启动即 `ImportError`；`package-data` 对顶层 `py_modules` 不生效，导致 wheel 里
+  没有 `guest/*.ps1` 和 `mcp_stdio_bridge.py`，所有转发功能在 pip 安装环境下失效。
+  现在 `guest/` 声明为包并随 wheel 分发，`MANIFEST.in` 保证 sdist 含脱敏配置模板。
+- **修复局部覆盖吞掉配置**：CLI/MCP 只传 `--bridge-port` 时，三套转发构造逻辑把传入
+  dict 当成完整配置，`config.json` 里的 `python`/`module`/`remote_dir`/`command` 被静默
+  打回默认值。现在统一先合并配置段再应用覆盖。
 - `guest/agent.ps1` 单实例锁读取的 PID 先做纯 ASCII 数字与范围校验，再用 `[long]` 转换后
   拼进 WQL 过滤条件；共享盘上的锁文件被写坏/截断时视为损坏并忽略，不会注入进程过滤或
   误判成旧实例导致新代理永远起不来。
-- **UI 交互启动改用客户机 Z: 映射盘路径**：`setup` 拉起 `HTTPDebuggerUI.exe` 时，把 UNC
-  (`\\vmware-host\Shared Folders\D\...`) 换算成 `Z:\D\...`（VMware 自带映射，无需任何
-  配置；也可用 `share.guest_root` 的盘符覆盖）。绿色版从 UNC 启动 GUI 曾导致客户机不稳定，
-  而用户日常手动启动一直用 Z:，改为一致。**注意服务 `HTTPDebuggerPro` 和桥接脚本仍用 UNC**
-  ——它们跑在 Session 0 看不到 Z: 映射，只有 Session 1 的 GUI 用 Z:。
+- **UI 交互启动用客户机 Z: 映射盘路径，并自动补映射**：`setup` 拉起 `HTTPDebuggerUI.exe`
+  时，把 UNC (`\\vmware-host\Shared Folders\D\...`) 换算成 `Z:\D\...`（VMware Tools 默认
+  映射；也可用 `share.guest_root` 的盘符覆盖）。绿色版从 UNC 启动 GUI 曾导致客户机不稳定，
+  而用户日常手动启动一直用 Z:，改为一致。Z: 由 VMware「映射网络驱动器」选项提供，用户关闭后
+  交互会话里就看不到；启动脚本会先用 `net use` 补回同一 UNC 根再拉起 UI，避免静默失败。
+  **服务 `HTTPDebuggerPro` 和桥接脚本仍用 UNC**——它们跑在 Session 0，且 vmrun 独立会话
+  不会继承交互用户的盘符映射。
 
 MCP 工具入口（`vm_net` 的 action）：`httpdbg_bridge_status` / `httpdbg_bridge_start`
 / `httpdbg_bridge_stop` / `httpdbg_bridge_setup`，可选参数 `bridge_port`、`command`。
+
+#### HTTP Debugger 客户端配置对照
+
+HTTP Debugger MCP 服务器面板状态为 `Ready, Waiting` 时，三个页签给的都是**客户机交互会话**
+里直接 spawn 的 stdio 配置：
+
+- Claude Code：`claude mcp add -s user http-debugger -- "Z:\D\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe"`
+- Codex：`[mcp_servers.http-debugger]`，`command = "Z:\\D\\Program Files\\HTTP Debugger\\HTTPDebuggerMcp.exe"`，`args = []`
+- 其他客户端：服务器名 `http-debugger`，可执行文件同上，参数空，传递方式 `stdio`。
+
+这三种模式**只生成不同客户端的配置片段，不改变 MCP 服务本身**：服务端永远是
+`Ready, Waiting`，都连同一个命名管道 `\\.\pipe\HttpDebuggerMcp`。因此本工具不需要
+你选模式，`vmctl httpdbg setup` 全自动完成注册表开关、服务路径/状态、Z: 映射、
+UI 启动、管道等待和桥接探针，并把宿主机应连的 `endpoint` 直接返回，真正无人干预。
+
+宿主/workbuddy 端不能 spawn 客户机进程，应连桥出的 TCP 端点 `http://<guest_ip>:25133`
+（stdio-over-TCP，换行分隔 JSON-RPC），不要把 `Z:\...` 填到宿主机客户端。
+`python vmctl.py httpdbg config --json` 默认输出 `bridge` 模式（直接可用），也可用
+`--mode claude|codex|other` 查看对应片段；其中 Codex TOML 已对反斜杠转义——面板里
+直接显示的未转义版本粘贴到 `config.toml` 可能无法解析。
 
 ### 注意事项
 

@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import socket
 import subprocess
@@ -25,6 +26,7 @@ from unittest import mock
 from vmcore import Config, VM
 from vmtunnel import HttpDebuggerBridge, HTTPDBG_BRIDGE_DEFAULTS, TunnelError
 import vmtunnel
+import vmctl
 
 BRIDGE = Path(__file__).resolve().parent.parent / "guest" / "mcp_stdio_bridge.py"
 
@@ -195,6 +197,19 @@ class TestHttpDebuggerBridge(unittest.TestCase):
         b = HttpDebuggerBridge(self.vm, {"bridge_port": 26001, "command": "C:\\my\\Mcp.exe"})
         self.assertEqual(b.cfg["bridge_port"], 26001)
         self.assertEqual(b.cfg["command"], "C:\\my\\Mcp.exe")
+
+    def test_partial_override_keeps_config_values(self):
+        """只覆盖端口时，config.json 里的 python/remote_dir/command 必须保留。"""
+        self.vm.cfg["httpdbg_bridge"] = {
+            "python": r"D:\Py\python.exe",
+            "remote_dir": "my-httpdbg",
+            "command": r"\\vmware-host\Shared Folders\D\Tools\Mcp.exe",
+        }
+        b = HttpDebuggerBridge(self.vm, {"bridge_port": 26001})
+        self.assertEqual(b.cfg["bridge_port"], 26001)
+        self.assertEqual(b.cfg["python"], r"D:\Py\python.exe")
+        self.assertEqual(b.cfg["remote_dir"], "my-httpdbg")
+        self.assertEqual(b.cfg["command"], r"\\vmware-host\Shared Folders\D\Tools\Mcp.exe")
 
     def test_invalid_port_rejected(self):
         with self.assertRaises(TunnelError):
@@ -460,8 +475,8 @@ class TestHttpDebuggerBridge(unittest.TestCase):
         b3 = HttpDebuggerBridge(vm, {"command": r"Z:/D/Program Files/HTTP Debugger/HTTPDebuggerMcp.exe"})
         self.assertEqual(b3._interactive_ui_path(), expect)
 
-    def test_launch_ui_uses_interactive_path(self):
-        """_launch_guest_ui 下发给 vmrun 的必须是换算后的 Z: 路径。"""
+    def test_launch_ui_uses_interactive_path_and_restores_z_drive(self):
+        """交互启动用 EncodedCommand：先补回 Z: 映射，再拉起 Z:\\D\\... 的 UI。"""
         b = HttpDebuggerBridge(self.vm)
         self.vm.cfg["guest"] = {"user": "u", "password": "p"}
         self.vm._redact = lambda s: s
@@ -473,7 +488,28 @@ class TestHttpDebuggerBridge(unittest.TestCase):
             r = b._launch_guest_ui(timeout=5)
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["ui"], expect)
-        self.assertEqual(run.call_args[0][0][-1], expect, "vmrun 最后一个参数应是 Z: 路径")
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[-2], "-EncodedCommand")
+        script = base64.b64decode(argv[-1]).decode("utf-16le")
+        self.assertIn("net.exe use Z:", script)
+        self.assertIn(r"\\vmware-host\Shared Folders\D", script)
+        self.assertIn(expect, script)
+        self.assertIn("Start-Process", script)
+
+    def test_interactive_launch_script_skips_remap_for_drive_path(self):
+        """command 已是盘符路径时不猜测 UNC，不强行覆盖用户自己的映射。"""
+        b = HttpDebuggerBridge(self.vm, {"command": r"Z:/D/Program Files/HTTP Debugger/HTTPDebuggerMcp.exe"})
+        script, ui = b._interactive_launch_script()
+        self.assertNotIn("net.exe use", script)
+        self.assertIn(r"Z:\D\Program Files\HTTP Debugger\HTTPDebuggerUI.exe", ui)
+
+    def test_interactive_launch_script_uses_custom_drive(self):
+        """share.guest_root 显式盘符时，补映射也用该盘符而不是硬编码 Z:。"""
+        self.vm.cfg["share"]["guest_root"] = r"Y:\D\v"
+        b = HttpDebuggerBridge(self.vm)
+        script, ui = b._interactive_launch_script()
+        self.assertIn("net.exe use Y:", script)
+        self.assertIn(r"Y:\D\Program Files\HTTP Debugger\HTTPDebuggerUI.exe", ui)
 
     def test_launch_ui_retries_until_console_session_ready(self):
         """刚开机控制台未登录时 -interactive 会失败，应重试而不是直接放弃。"""
@@ -490,6 +526,35 @@ class TestHttpDebuggerBridge(unittest.TestCase):
             r = b._launch_guest_ui(timeout=10)
         self.assertTrue(r["ok"], r)
         self.assertEqual(run.call_count, 2)
+
+
+    def test_cli_config_exposes_guest_stdio_and_host_tcp(self):
+        """httpdbg config 同时给出 UI 的 Z: stdio 配置与宿主机 TCP 端点。"""
+        a = SimpleNamespace(
+            action="config", bridge_port=None, bind_ip=None, python=None,
+            command=None, remote_dir=None, cmd_arg=None, json=True, mode="bridge")
+        captured = []
+        with mock.patch.object(vmctl, "emit", side_effect=lambda obj, *_: captured.append(obj)):
+            rc = vmctl.cmd_httpdbg(self.vm, a)
+        self.assertEqual(rc, 0)
+        r = captured[0]
+        cc = r["client_config"]
+        self.assertEqual(cc["in_guest_stdio"]["command"],
+                         r"Z:\D\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe")
+        self.assertEqual(cc["host_tcp"]["url"], "http://192.168.169.128:25133")
+        self.assertEqual(r["mode"], "bridge")
+        self.assertIn("host_tcp", r["selected"])
+        self.assertIn('claude mcp add', cc["claude_code"])
+        # TOML 基本字符串必须转义反斜杠，否则官方 UI 的片段直接粘贴会解析失败。
+        self.assertIn(r"Z:\\D\\Program Files", cc["codex_toml"])
+
+        # --mode 只切换展示哪段配置，默认 bridge 已可直接用；三种模式不改变服务端。
+        a.mode = "claude"
+        captured.clear()
+        with mock.patch.object(vmctl, "emit", side_effect=lambda obj, *_: captured.append(obj)):
+            vmctl.cmd_httpdbg(self.vm, a)
+        self.assertEqual(captured[0]["mode"], "claude")
+        self.assertIn("claude_code", captured[0]["selected"])
 
 
 if __name__ == "__main__":

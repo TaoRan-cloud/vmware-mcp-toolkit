@@ -14,7 +14,7 @@
     "_launcher说明": "不要用 .cmd 启动器：Z: 是网络盘，运行其中的 .cmd 会弹『打开文件-安全警告』。用 powershell -f 直接加载 .ps1 可绕开。",
     "host_root": "D:\\v",
     "guest_root": "Z:\\D\\v",
-    "_guest_root_unc说明": "vmrun 直连通道(独立 session)里 Z: 映射不可见，必须用 UNC 路径访问同一共享目录。",
+    "_guest_root_unc说明": "vmrun 直连通道(独立 session)不继承交互用户的 Z: 映射，必须用 UNC 路径访问同一共享目录；Z: 由 VMware Tools 映射，用户可在虚拟机设置里关闭。",
     "guest_root_unc": "\\\\vmware-host\\Shared Folders\\D\\v",
     "launcher": "powershell -ep bypass -f Z:\\D\\v\\r.ps1",
     "agent_launcher": "powershell -ep bypass -w hidden -f Z:\\D\\v\\agent.ps1"

@@ -15,8 +15,13 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-py-modules = ["vmcore", "vmctl", "vm_mcp", "vmware_ext"]
+# vmtunnel 被 vmctl / vm_mcp 直接 import，漏掉会导致 pip 安装后命令启动即 ImportError。
+py-modules = ["vmcore", "vmtunnel", "vmctl", "vm_mcp", "vmware_ext"]
+# guest 是运行时资源目录（agent/r.ps1、mcp_stdio_bridge.py 等）。声明为包，
+# 否则 package-data 对顶层 py_modules 不生效，wheel 安装后转发功能全部失效。
+packages = ["guest"]
 
 [tool.setuptools.package-data]
-# 真实 config.json 含客户机凭据，绝不打包/提交；只分发脱敏模板。
-"*" = ["config.example.json", "guest/*.ps1", "guest/*.cmd"]
+guest = ["*.ps1", "*.cmd", "*.py"]
+# 真实 config.json 含客户机凭据，绝不打包；config.example.json 保留在 sdist 供复制。
+"*" = ["config.example.json"]

@@ -1128,7 +1128,7 @@ class VM:
     def direct_trigger(self, timeout: float = 60) -> bool:
         """
         用直连通道触发一次 r.ps1 扫描（复用共享盘取结果）。
-        注意：vmrun 的独立 session 里没有 Z: 映射，必须用 UNC 路径访问共享目录。
+        注意：vmrun 的独立 session 不继承交互用户的 Z: 映射，必须用 UNC 路径访问共享目录。
         """
         self.ensure_layout()
         root = self.share.get("guest_root_unc") or self.share["guest_root"]
@@ -1409,7 +1409,7 @@ class VM:
         cfg_path = self.host_root / "http_config.json"
         # 客户机安装脚本会读这个文件；原子发布避免它读到写了一半的 token。
         self._write_text_atomic(cfg_path, json.dumps(cfg, ensure_ascii=False))
-        # vmrun 独立 session 里 Z: 映射不可见，必须用 UNC 路径（复用上面归一化的 root）
+        # vmrun 独立 session 不继承交互用户的 Z: 映射，必须用 UNC 路径（复用上面归一化的 root）
         runner = root + "\\http_install.ps1"
         # direct 执行安装脚本（WMI 造独立进程 + 注册计划任务）
         # root 来自可配置 UNC 路径，走 _ps_literal 转义避免单引号提前闭合
@@ -2807,7 +2807,7 @@ class VM:
         rel = self._safe_text(rel, "tools_relative", max_len=512)
         name = self._safe_text(name, "launcher_name", max_len=256)
         report_path = self.host_root / "tools_report.json"
-        # 客户机 UNC 路径 -> 共享盘；vmrun 独立 session 里 Z: 不可见，必须用 UNC
+        # 客户机 UNC 路径 -> 共享盘；vmrun 独立 session 不继承交互盘映射，必须用 UNC
         share_unc_report = (self.share.get("guest_root_unc") or self.share["guest_root"]) + chr(92) + "tools_report.json"
         args = ["-Action", action, "-ToolsRelative", self._ps_literal(rel),
                 "-LauncherName", self._ps_literal(name),

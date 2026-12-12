@@ -56,6 +56,19 @@ class TestX64dbgBridgeConfig(unittest.TestCase):
         b = X64dbgBridge(self.vm, {"bridge_port": 26000})
         self.assertEqual(b.cfg["bridge_port"], 26000)
 
+    def test_partial_override_keeps_config_values(self):
+        """只覆盖端口时，config.json 里的 python/module/remote_dir 必须保留。"""
+        self.vm.cfg["x64dbg_bridge"] = {
+            "python": r"D:\Py\python.exe",
+            "module": "custom.server",
+            "remote_dir": "my-x64dbg",
+        }
+        b = X64dbgBridge(self.vm, {"bridge_port": 26000})
+        self.assertEqual(b.cfg["bridge_port"], 26000)
+        self.assertEqual(b.cfg["python"], r"D:\Py\python.exe")
+        self.assertEqual(b.cfg["module"], "custom.server")
+        self.assertEqual(b.cfg["remote_dir"], "my-x64dbg")
+
     def test_invalid_port_rejected(self):
         with self.assertRaises(TunnelError):
             X64dbgBridge(self.vm, {"bridge_port": 70000})

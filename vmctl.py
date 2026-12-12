@@ -775,11 +775,53 @@ def cmd_httpdbg(vm: VM, a):
     elif act == "stop":
         r = bridge.stop()
     elif act == "config":
-        r = {"ok": True, "config": bridge.cfg,
-             "endpoint": f"{bridge._guest_host()}:{bridge.cfg['bridge_port']}",
-             "usage": "1) 客户机运行 HTTP Debugger 并启用 MCP"
-                      "  2) 宿主机 vmctl httpdbg start"
-                      "  3) MCP 客户端连 http://<guest_ip>:25133"}
+        gh = bridge._guest_host()
+        port = bridge.cfg["bridge_port"]
+        ui_exe = bridge._interactive_path(bridge.cfg["command"])
+        # HTTP Debugger UI 的「其他客户端」页给的是客户机交互会话里的 stdio 路径
+        # (Z:\D\...)；宿主机 MCP 客户端不能直接 spawn 客户机进程，必须走本工具的 TCP 桥。
+        # 两种配置都列出来，避免用户把 Z: 路径填到宿主机客户端后报找不到文件。
+        cc = {
+            "in_guest_stdio": {
+                "server_name": "http-debugger",
+                "command": ui_exe,
+                "args": [],
+                "transport": "stdio",
+                "note": "客户机交互会话里的客户端用；Z: 由 VMware Tools 映射，setup 会自动补回",
+            },
+            "host_tcp": {
+                "url": f"http://{gh}:{port}",
+                "protocol": "stdio-over-TCP (newline-delimited JSON-RPC)",
+                "note": "宿主机 MCP 客户端连这里；不要填 Z: 路径",
+            },
+            "claude_code": f'claude mcp add -s user http-debugger -- "{ui_exe}"',
+            "codex_toml": (
+                "[mcp_servers.http-debugger]\n"
+                f'command = "{ui_exe.replace(chr(92), chr(92) * 2)}"\n'
+                "args = []"
+            ),
+        }
+        mode = str(getattr(a, "mode", "bridge") or "bridge").strip().lower()
+        selected = {
+            "bridge": {"host_tcp": cc["host_tcp"]},
+            "claude": {"claude_code": cc["claude_code"], "host_tcp": cc["host_tcp"]},
+            "codex": {"codex_toml": cc["codex_toml"], "host_tcp": cc["host_tcp"]},
+            "other": {"in_guest_stdio": cc["in_guest_stdio"], "host_tcp": cc["host_tcp"]},
+        }.get(mode)
+        if selected is None:
+            r = {"ok": False, "hint": f"未知客户端模式：{mode}"}
+        else:
+            r = {
+                "ok": True,
+                "mode": mode,
+                "selected": selected,
+                "config": bridge.cfg,
+                "endpoint": f"{gh}:{port}",
+                "usage": "1) 客户机运行 HTTP Debugger 并启用 MCP"
+                         "  2) 宿主机 vmctl httpdbg setup（全自动，无需选模式）"
+                         "  3) MCP 客户端连 http://<guest_ip>:25133",
+                "client_config": cc,
+            }
     else:
         r = {"ok": False, "hint": f"未知操作：{act}"}
     if a.json:
@@ -1106,6 +1148,10 @@ def build_parser():
     s.add_argument("--cmd-arg", dest="cmd_arg", action="append", default=None,
                    help="传给 exe 的参数，可重复（带空格的参数整体作为一个值传入）")
     s.add_argument("--remote-dir", dest="remote_dir", default=None)
+    s.add_argument("--mode", choices=["bridge", "claude", "codex", "other"],
+                   default="bridge",
+                   help="config 输出哪种客户端配置：bridge(默认，宿主机 TCP)/claude/codex/other。"
+                        "三种 UI 模式只影响配置片段，不改变 MCP 服务本身")
     s.add_argument("--force", dest="force", action="store_true",
                    help="start 时先停掉旧桥接器再启动")
     _add_common(s); s.set_defaults(func=cmd_httpdbg)

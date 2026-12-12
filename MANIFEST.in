@@ -1,0 +1,3 @@
+include README.md
+include config.example.json
+recursive-include guest *.ps1 *.cmd *.py

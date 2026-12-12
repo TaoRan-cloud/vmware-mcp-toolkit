@@ -65,6 +65,18 @@ class TunnelError(VMError):
     """隧道领域错误，继承 VMError 以便 MCP/CLI 既有错误处理直接复用。"""
 
 
+def _merge_config(base, override) -> dict:
+    """配置段 + 调用方覆盖：只给一个字段时不能把其余配置打回默认值。
+
+    vmctl/vm_mcp 的 --bridge-port 等参数是「局部覆盖」，此前构造函数把传入
+    dict 当成完整配置，导致 config.json 里的 python/module/remote_dir 等被静默丢弃。
+    """
+    out = dict(base) if isinstance(base, dict) else {}
+    if isinstance(override, dict):
+        out.update(override)
+    return out
+
+
 def _port(value, what: str) -> int:
     if isinstance(value, bool):
         raise TunnelError(f"{what} 必须是端口整数：{value!r}")
@@ -95,8 +107,7 @@ def _host(value, what: str) -> str:
 
 def normalize_tunnel_config(raw=None, cfg=None) -> dict:
     """合并 config.mcp_tunnel 与默认值并严格校验；不修改传入对象。"""
-    src = raw if isinstance(raw, dict) else (
-        cfg.get("mcp_tunnel") if isinstance(cfg, dict) else None) or {}
+    src = _merge_config(cfg.get("mcp_tunnel") if isinstance(cfg, dict) else None, raw)
     out = dict(TUNNEL_DEFAULTS)
     for k in ("target_host", "local_host", "bind_ip"):
         if k in src:
@@ -131,7 +142,7 @@ class McpTunnel:
         return _host(str(h), "guest_ip")
 
     def _relay_script_remote(self) -> str:
-        """relay 脚本在客户机里的路径（走 UNC，不依赖 Z: 映射）。"""
+        """relay 脚本在客户机里的路径（走 UNC，不依赖交互会话的 Z: 映射）。"""
         share = self.vm.cfg.get("share") or {}
         unc = share.get("guest_root_unc")
         return f"{unc}\\mcp_relay.ps1" if unc else ""
@@ -425,8 +436,9 @@ class X64dbgBridge:
             raise TunnelError("X64dbgBridge 需要一个 VM 实例")
         self.vm = vm
         self.cfg = dict(X64DBG_BRIDGE_DEFAULTS)
-        raw = config if isinstance(config, dict) else (
-            (vm.cfg or {}).get("x64dbg_bridge") if isinstance(vm.cfg, dict) else None) or {}
+        raw = _merge_config(
+            (vm.cfg or {}).get("x64dbg_bridge") if isinstance(vm.cfg, dict) else None,
+            config)
         for k in ("module", "remote_dir"):
             if k in raw and isinstance(raw[k], str) and raw[k].strip():
                 self.cfg[k] = raw[k].strip()
@@ -654,8 +666,9 @@ class HttpDebuggerBridge:
             raise TunnelError("HttpDebuggerBridge 需要一个 VM 实例")
         self.vm = vm
         self.cfg = dict(HTTPDBG_BRIDGE_DEFAULTS)
-        raw = config if isinstance(config, dict) else (
-            (vm.cfg or {}).get("httpdbg_bridge") if isinstance(vm.cfg, dict) else None) or {}
+        raw = _merge_config(
+            (vm.cfg or {}).get("httpdbg_bridge") if isinstance(vm.cfg, dict) else None,
+            config)
         for k in ("command", "remote_dir", "python"):
             if k in raw and isinstance(raw[k], str) and raw[k].strip():
                 self.cfg[k] = raw[k].strip()
@@ -990,43 +1003,84 @@ class HttpDebuggerBridge:
         )
 
     def _interactive_ui_path(self) -> str:
-        """把 UNC 的 UI 路径换算成客户机交互会话可见的 Z: 映射盘路径。
+        """把 UNC 的 UI 路径换算成客户机交互会话习惯的 Z: 映射盘路径。
 
         绿色版装在共享 D 盘：UNC 下是 `\\\\vmware-host\\Shared Folders\\D\\...`，
-        交互会话里同一目录映射为 `Z:\\D\\...`。vmrun -interactive 拉起的是 Session 1
-        的 GUI，用 Z: 路径最稳（用户日常也是这么手动启动的）；UNC 虽在交互会话
-        通常也可用，但绿色版从 UNC 启动 GUI 曾导致客户机不稳定。服务/桥接脚本
-        跑在 Session 0 看不到 Z:，仍必须用 UNC——本方法只服务于 UI 交互启动。
+        VMware Tools 默认在交互会话把它映射成 `Z:\\D\\...`（用户日常也是这么启动的）。
+        vmrun -interactive 拉起的是 Session 1 的 GUI，用该路径最稳；服务/桥接脚本
+        跑在 Session 0，且 vmrun 独立会话不继承交互用户的盘符映射，仍必须用 UNC。
 
-        换算依据 share.guest_root 与 share.guest_root_unc 的前缀对应关系；若配置
-        缺失或 command 不是 UNC，则原样返回 UNC 路径（退化为旧行为）。
+        注意：Z: 来自 VMware「映射网络驱动器」选项，用户可以在虚拟机设置里关掉；
+        关掉后 UNC 仍可用，但 UI 交互启动需要先恢复映射。_launch_guest_ui 会尝试
+        自动补映射，失败时给出明确提示。share.guest_root 显式配置时以其盘符为准；
+        command 已是盘符路径则原样返回。
         """
         command = self.cfg["command"]
         ui_exe = ntpath.join(ntpath.dirname(command), "HTTPDebuggerUI.exe")
-        # 非 UNC（已经是盘符路径）：交互会话直接用，无需换算。
-        # ntpath.join 在混合路径上可能留下 '/'，统一成反斜杠避免路径风格不一。
-        if not command.startswith("\\\\"):
-            return ui_exe.replace("/", "\\")
-        # VMware 把主机共享文件夹统一挂到客户机 Z:\ 下，这是 VMware 自身的映射，
-        # 不依赖本工具的 share 配置——所以默认就用 Z:，无需任何额外配置。
-        # 只有用户显式配置了 share.guest_root 的盘符（如 Z:）才覆盖，便于非默认盘符环境。
+        return self._interactive_path(ui_exe)
+
+    def _interactive_path(self, path: str) -> str:
+        """把客户机 UNC 路径换算成交互会话的 Z: 路径；已是盘符则原样返回。"""
+        path = str(path).replace("/", "\\")
+        if not path.startswith("\\\\"):
+            return path
+        # VMware 把主机共享文件夹挂到客户机 Z:\，不依赖本工具的 share 配置。
+        # 只有显式配置 share.guest_root 的盘符才覆盖。
         share = (self.vm.cfg or {}).get("share") or {}
         drv = share.get("guest_root") if isinstance(share, dict) else None
         drv_letter = ntpath.splitdrive(drv)[0] if isinstance(drv, str) else ""
         if not drv_letter:
             drv_letter = "Z:"
-        # \\vmware-host\Shared Folders\D\...  ->  Z:\D\...
-        # 兼容两种写法：\\vmware-host\... 与 \\.host\...
         for unc_prefix in ("\\\\vmware-host\\Shared Folders\\",
                            "\\\\.host\\Shared Folders\\"):
-            if ui_exe.lower().startswith(unc_prefix.lower()):
-                return drv_letter + "\\" + ui_exe[len(unc_prefix):]
-        # 其他 UNC（非 VMware 共享）保持原样，退化为旧行为。
-        return ui_exe
+            if path.lower().startswith(unc_prefix.lower()):
+                return drv_letter + "\\" + path[len(unc_prefix):]
+        return path
+
+    def _unc_share_root(self) -> str:
+        """从 UNC command 截取共享根，如 \\vmware-host\\Shared Folders\\D。"""
+        command = self.cfg["command"]
+        if not command.startswith("\\\\"):
+            return ""  # 已配置盘符路径：不需要补映射
+        parts = command.strip("\\").split("\\")
+        if len(parts) >= 3 and parts[1].lower() == "shared folders":
+            return "\\\\" + "\\".join(parts[:3])
+        if len(parts) >= 2:  # 非 VMware UNC：退化为 \\server\share
+            return "\\\\" + "\\".join(parts[:2])
+        return ""
+
+    def _interactive_launch_script(self) -> tuple[str, str]:
+        """生成 Session 1 的 PowerShell：必要时补 Z: 映射，再启动绿色版 UI。
+
+        返回 (脚本, UI 路径)。只在交互会话里检查/映射盘符；Session 0 的服务与
+        桥接脚本依旧使用 UNC，不受影响。用户关闭 VMware 的盘符映射后，这里
+        用 net use 补回同一 UNC 根，避免 vmrun 直接启动 Z: 路径时静默失败。
+        """
+        ui_exe = self._interactive_ui_path()
+        ui_lit = self.vm._ps_literal(ui_exe)
+        drive, tail = ntpath.splitdrive(ui_exe)
+        first = tail.strip("\\").split("\\", 1)[0] if tail else ""
+        root = drive + "\\" + first if drive and first else (drive + "\\" if drive else "")
+        unc_root = self._unc_share_root()
+        lines: list[str] = []
+        if root and unc_root and drive:
+            root_lit = self.vm._ps_literal(root)
+            unc_lit = self.vm._ps_literal(unc_root)
+            lines.extend([
+                f"if (-not (Test-Path -LiteralPath {root_lit})) {{",
+                f"  & net.exe use {drive} {unc_lit} /persistent:yes | Out-Null",
+                "}",
+            ])
+        lines.extend([
+            f"if (-not (Test-Path -LiteralPath {ui_lit})) {{ Write-Output 'UI_MISSING'; exit 2 }}",
+            f"Start-Process -FilePath {ui_lit}",
+            "Write-Output 'UI_LAUNCHED'",
+        ])
+        return "\n".join(lines), ui_exe
 
     def _launch_guest_ui(self, timeout: float = 30) -> dict:
         """用 VMware 交互会话从共享盘拉起绿色版 UI（不复制文件）。"""
-        ui_exe = self._interactive_ui_path()
+        script, ui_exe = self._interactive_launch_script()
         g = self.vm.cfg.get("guest") or {}
         if not isinstance(g, dict) or not g.get("user") or not g.get("password"):
             return {"ok": False, "hint": "未配置 guest 凭据，无法交互启动 UI；"
@@ -1039,8 +1093,14 @@ class HttpDebuggerBridge:
         if not vmrun.is_file():
             return {"ok": False, "hint": "找不到 vmrun，无法启动客户机 UI"}
         vmx = str(self.vm.cfg.get("vmx") or "")
+        # 与 vmcore._vmrun_direct 同样用 -EncodedCommand：脚本里含 UNC 反斜杠、
+        # 空格与可能的单引号，直接当参数传会被 vmrun/PowerShell 二次拆分。
+        import base64
+        enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         cmd = [str(vmrun), "-T", "ws", "-gu", str(g["user"]), "-gp", str(g["password"]),
-               "runProgramInGuest", vmx, "-interactive", "-noWait", ui_exe]
+               "runProgramInGuest", vmx, "-interactive", "-noWait", ps,
+               "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc]
         deadline = time.time() + min(timeout, 20)
         last_raw = ""
         while time.time() < deadline:
@@ -1112,7 +1172,23 @@ class HttpDebuggerBridge:
         if not ok and not hint:
             hint = (f"预检结果：SERVICE={pre['SERVICE']} UI={pre['UI']} PIPE={pre['PIPE']}；"
                     "确认绿色版服务与 MCP 开关已启用")
-        return {"ok": ok, "preflight": pre, "steps": steps, "hint": hint}
+        # 无人值守场景：setup 成功后直接把宿主机客户端该连的地址带出来，
+        # 不必再去 UI 里选 Claude/Codex/其他模式——那三种只生成配置片段。
+        try:
+            endpoint = f"http://{self._guest_host()}:{self.cfg['bridge_port']}"
+        except TunnelError:
+            endpoint = ""
+        return {
+            "ok": ok, "preflight": pre, "steps": steps, "hint": hint,
+            "endpoint": endpoint,
+            "client_config": {
+                "host_tcp": {
+                    "url": endpoint,
+                    "protocol": "stdio-over-TCP (newline-delimited JSON-RPC)",
+                    "note": "宿主机 MCP 客户端连这里；三种 UI 模式无需选择",
+                }
+            } if endpoint else {},
+        }
 
     def stop(self, timeout: float = 30) -> dict:
         """停止客户机桥接器进程。"""

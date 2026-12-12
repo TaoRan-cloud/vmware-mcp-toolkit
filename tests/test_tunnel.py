@@ -54,6 +54,14 @@ class TestTunnelConfig(unittest.TestCase):
         self.assertEqual(c["target_port"], 9999)
         self.assertEqual(c["local_port"], 12345)
 
+    def test_partial_override_keeps_config_file_values(self):
+        """CLI/MCP 只传一个端口时，config.json 里的其余字段不能被打回默认值。"""
+        cfg = {"mcp_tunnel": {"target_host": "127.0.0.2", "guest_host": "10.0.0.9"}}
+        c = normalize_tunnel_config({"listen_port": 26000}, cfg)
+        self.assertEqual(c["listen_port"], 26000)
+        self.assertEqual(c["target_host"], "127.0.0.2")
+        self.assertEqual(c["guest_host"], "10.0.0.9")
+
     def test_bad_ports(self):
         for bad in (0, 65536, True, "80.9", "１２", -1, None):
             with self.subTest(bad=bad):
