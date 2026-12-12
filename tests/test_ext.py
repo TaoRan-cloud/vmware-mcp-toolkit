@@ -847,6 +847,24 @@ class TestHttpChannelSafety(unittest.TestCase):
                          "SUPER-SECRET-TOKEN")
         self.assertEqual(list(vm.host_root.glob("*.tmp")), [])
 
+    def test_install_config_uses_custom_runner_path(self):
+        vm = self.vm
+        vm.share = {"guest_root": "Z:\\D\\v",
+                    "guest_root_unc": "\\\\vmware-host\\Shared Folders\\Custom"}
+        vm.direct_available = lambda: True
+        vm.http_config = lambda cfg: {"host": "192.168.1.9", "port": 8080,
+                                      "path": "/vmmcp/", "token": "tok",
+                                      "timeout": 20}
+        vm._vmrun_direct = lambda cmd, timeout=90: (0, "ok")
+        vm.http_install()
+        cfg = json.loads((vm.host_root / "http_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["runner_path"],
+                         "\\\\vmware-host\\Shared Folders\\Custom\\r.ps1")
+        # 客户机安装脚本要读取该字段，且 token 必须加引号（含空格时不能被拆参数）
+        src = (ROOT / "guest" / "http_install.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("$cfg.runner_path", src)
+        self.assertIn("' -Token \"'", src)
+
     def test_invalid_config_is_vmerror(self):
         for bad in ({"port": "abc"}, {"port": 70000}, {"timeout": 0}, {"timeout": "x"}):
             with self.subTest(bad=bad):
@@ -1583,6 +1601,35 @@ class TestCliBatchSplit(unittest.TestCase):
         with mock.patch("builtins.print"):
             vmctl.cmd_batch(FakeVM(), a)
         self.assertEqual(seen["commands"], ["'a;b'", "whoami"])
+
+
+class TestCleanActiveJob(unittest.TestCase):
+    """清理不能删掉正在执行（run/ 里还有脚本）的任务输出。"""
+
+    def test_running_job_output_kept(self):
+        import time
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vm = VM.__new__(VM)
+            vm.verbose = False
+            vm.host_root = root
+            vm.in_dir, vm.run_dir = root / "in", root / "run"
+            vm.out_dir, vm.debug_dir = root / "out", root / "debug"
+            for d in (vm.in_dir, vm.run_dir, vm.out_dir, vm.debug_dir):
+                d.mkdir()
+            vm.ensure_layout = lambda: None
+            old = time.time() - 7200
+            active = vm.out_dir / "active.txt"
+            orphan = vm.out_dir / "orphan.txt"
+            active.write_text("running", encoding="utf-8")
+            orphan.write_text("dead", encoding="utf-8")
+            os.utime(active, (old, old))
+            os.utime(orphan, (old, old))
+            (vm.run_dir / "active.ps1").write_text("'x'", encoding="utf-8")
+
+            r = vm.clean(hours=1, keep=0, dry_run=True)
+            self.assertNotIn("active.txt", r["files"])
+            self.assertIn("orphan.txt", r["files"])
 
 
 if __name__ == "__main__":

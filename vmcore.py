@@ -767,14 +767,17 @@ class VM:
         if not h:
             return {"ok": False, "error": "未配置 http 通道"}
         # 写 config 到共享盘供安装脚本读取
+        # guest_root_unc 可由用户配置；安装脚本原先硬编码默认共享路径，
+        # 自定义共享目录时 @trigger@ 找不到 r.ps1。随配置一并下发实际路径。
+        root = (self.share.get("guest_root_unc") or self.share["guest_root"]).rstrip("\\")
         cfg = {
             "port": h["port"], "token": h["token"], "bind_ip": h["host"],
+            "runner_path": root + "\\r.ps1",
         }
         cfg_path = self.host_root / "http_config.json"
         # 客户机安装脚本会读这个文件；原子发布避免它读到写了一半的 token。
         self._write_text_atomic(cfg_path, json.dumps(cfg, ensure_ascii=False))
-        # vmrun 独立 session 里 Z: 映射不可见，必须用 UNC 路径
-        root = self.share.get("guest_root_unc") or self.share["guest_root"]
+        # vmrun 独立 session 里 Z: 映射不可见，必须用 UNC 路径（复用上面归一化的 root）
         runner = root + "\\http_install.ps1"
         # direct 执行安装脚本（WMI 造独立进程 + 注册计划任务）
         rc, out = self._vmrun_direct(f"& '{runner}'", timeout=90)
@@ -1457,9 +1460,15 @@ class VM:
                 log = self.out_dir / (d.stem + ".txt")
                 if log.is_file():
                     targets.append(log)
-        # 孤儿 .txt（没有 .done 的），超过保留期也清掉
+        # 孤儿 .txt（没有 .done 的），超过保留期也清掉。
+        # 但正在执行的任务会先写 .txt、跑完才写 .done，且脚本已被搬到 run/；
+        # 若把 run/<job>.ps1 存在的文件删掉，r.ps1 后面追加输出会失败。
         for log in self.out_dir.glob("*.txt"):
-            if not (self.out_dir / (log.stem + ".done")).is_file() and log.stat().st_mtime < cutoff:
+            if (self.out_dir / (log.stem + ".done")).is_file():
+                continue
+            if (self.run_dir / (log.stem + ".ps1")).is_file():
+                continue
+            if log.stat().st_mtime < cutoff:
                 targets.append(log)
 
         seen, unique = set(), []
