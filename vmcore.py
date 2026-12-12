@@ -303,6 +303,8 @@ class VM:
     @staticmethod
     def _safe_port(value, what: str = "port") -> int:
         """端口必须是 1~65535 的整数；0 是 schema 的'未提供'哨兵，不能下发。"""
+        if isinstance(value, bool):
+            raise VMError(f"{what} 必须是 1~65535 的整数：{value!r}")
         try:
             n = int(value)
         except (TypeError, ValueError):
@@ -2198,6 +2200,10 @@ class VM:
                 raise VMError(f"{g}/{a} 的 {need} 必须是正整数：{raw!r}")
             if num <= 0:
                 raise VMError(f"{g}/{a} 的 {need} 必须 > 0（收到 {num}）")
+        if (g, a) == ("disk", "create"):
+            # CLI 早有 disk_type 非负校验，MCP 的通用数值清单漏了它；在共用入口补齐。
+            dtype = self._nonneg(kw.get("disk_type", 0), "disk_type", integer=True)
+            kw = dict(kw, disk_type=dtype)
         cli = self.vmcli()
         if g == "chipset":
             if a == "query": return cli.chipset_query()
@@ -2304,7 +2310,9 @@ class VM:
         elif g == "nic":
             if a == "list": return r.nic_list(kw["vm_id"])
             if a == "create": return r.nic_create(kw["vm_id"], kw.get("nic_type") or kw.get("type") or "nat")
-            if a == "delete": return r.nic_delete(kw["vm_id"], int(kw["index"]))
+            if a == "delete":
+                idx = self._nonneg(kw["index"], "index", integer=True)
+                return r.nic_delete(kw["vm_id"], idx)
         elif g == "folder":
             if a == "list": return r.folder_list(kw["vm_id"])
             if a == "create": return r.folder_create(kw["vm_id"], kw["folder_id"], kw["host_path"])

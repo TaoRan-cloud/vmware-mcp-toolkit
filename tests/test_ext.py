@@ -1632,5 +1632,32 @@ class TestCleanActiveJob(unittest.TestCase):
             self.assertIn("orphan.txt", r["files"])
 
 
+class TestNumericEdgeCases(unittest.TestCase):
+    """端口布尔值与两处直接调用 core 的数值脏值。"""
+
+    def test_bool_is_not_a_port(self):
+        with self.assertRaises(VMError):
+            VM._safe_port(True)
+
+    def test_rest_nic_delete_index_validated(self):
+        vm = VM.__new__(VM)
+        vm.rest = lambda: object()
+        with self.assertRaises(VMError):
+            vm.rest_action("nic", "delete", vm_id="vm-1", index="abc")
+
+    def test_hardware_disk_type_nonnegative(self):
+        vm = VM.__new__(VM)
+        vm.vmcli = lambda *a: object()
+        with self.assertRaises(VMError):
+            vm.hardware("disk", "create", filepath="x.vmdk", size_gb=10, disk_type=-1)
+
+    def test_mcp_rejects_negative_disk_type(self):
+        r = vm_mcp.call_tool(object(), "vm_hardware",
+                             {"group": "disk", "action": "create",
+                              "size_gb": 10, "disk_type": -1})
+        self.assertTrue(r.get("isError"))
+        self.assertIn("disk_type 不能为负数", r["content"][0]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

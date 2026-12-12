@@ -661,6 +661,7 @@ _NONNEG_KEYS = {
     "limit", "head", "tail", "index", "port", "host_port", "guest_port",
     "pid", "count", "size_mb", "size_gb", "cores", "threads", "x", "y",
     "button", "cpu", "memory_mb", "timeout", "delay", "hours", "keep",
+    "disk_type",
 }
 
 # 数值上限：没有上限时，delay=1e9 会让 time.sleep 卡住 MCP 进程到永久，
