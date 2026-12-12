@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
 import re
 import sys
@@ -798,6 +799,13 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                 got = type(args[key]).__name__
                 return _text(f"{name} 参数 {key} 需要{_TYPE_LABEL.get(want, want)}，"
                              f"实际收到 {got}（值：{raw!r}）", True)
+            # Python 的 json.loads 默认接受 NaN/Infinity（非标准 JSON）；
+            # 直接调用 call_tool 时也可能传入 float('nan')。这些值会让
+            # time.sleep(nan) 抛栈、timeout=NaN 让等待预算失效，必须先挡住。
+            if want in ("integer", "number") and isinstance(args[key], float) \
+                    and not math.isfinite(args[key]):
+                return _text(f"{name} 参数 {key} 必须是有限数值"
+                             f"（收到 {args[key]!r}）；NaN/Infinity 不是合法数值", True)
             if key in _NONNEG_KEYS and args[key] < 0:
                 return _text(f"{name} 参数 {key} 不能为负数（收到 {args[key]}）", True)
             if key in _MAX_KEYS and args[key] > _MAX_KEYS[key]:
@@ -1209,15 +1217,20 @@ def handle(vm: VM, req: dict):
                 "error": {"code": -32600, "message": "请求必须是 JSON 对象"}}
     method = req.get("method")
     rid = req.get("id")
-    params = req.get("params") or {}
-    if not isinstance(params, dict):
-        params = {}
+    raw_params = req.get("params")
 
     def ok(result):
         return {"jsonrpc": "2.0", "id": rid, "result": result}
 
     def err(code, message):
         return {"jsonrpc": "2.0", "id": rid, "error": {"code": code, "message": message}}
+
+    # JSON-RPC 2.0 的 params 必须是 object 或 by-position array；本服务端只实现
+    # 命名参数。旧实现把 list/string 静默改成 {}，调用方以为参数生效，实际全用默认值，
+    # 排查时极难发现。现在明确回 -32602，避免"看似成功、实际没生效"。
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return err(-32602, "params 必须是对象")
+    params = raw_params or {}
 
     # 通知（无 id）不需要响应。JSON-RPC 2.0 §4：任何不带 id 的请求都是通知，
     # 服务端【不得】回应——不只是 notifications/ 前缀的方法。此前无 id 的
@@ -1255,6 +1268,11 @@ def handle(vm: VM, req: dict):
         return ok({key: []})
 
     return err(-32601, f"不支持的方法：{method}")
+
+
+def _reject_json_constant(value):
+    """拒绝 JSON 标准之外的 NaN/Infinity/-Infinity。"""
+    raise ValueError(f"非法 JSON 常量：{value}")
 
 
 def serve(vm: VM):
@@ -1309,8 +1327,8 @@ def serve(vm: VM):
         if not line:
             continue
         try:
-            req = json.loads(line)
-        except json.JSONDecodeError:
+            req = json.loads(line, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError):
             out = {"jsonrpc": "2.0", "id": None,
                    "error": {"code": -32700, "message": "JSON 解析失败"}}
         else:
