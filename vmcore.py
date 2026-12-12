@@ -1527,10 +1527,13 @@ class VM:
     @staticmethod
     def _require_confirm(would_do: str, confirm: bool) -> dict | None:
         """
-        破坏性操作的确认闸门：confirm!=True 时返回预览 dict，调用方应直接返回它；
-        confirm=True 时返回 None，表示放行。保护用户环境不被误操作毁掉。
+        破坏性操作的确认闸门：未确认时返回预览 dict，调用方应直接返回它；
+        确认后返回 None 表示放行。保护用户环境不被误操作毁掉。
+
+        直接调用 VM 类时 confirm 常以字符串传入：bool("false") 是 True，
+        旧实现会把"false"当成确认，悄悄执行删除/回滚。这里统一用 _as_bool 解析。
         """
-        if confirm:
+        if _as_bool(confirm, False):
             return None
         return {
             "ok": False, "preview": True,

@@ -1659,5 +1659,29 @@ class TestNumericEdgeCases(unittest.TestCase):
         self.assertIn("disk_type 不能为负数", r["content"][0]["text"])
 
 
+class TestConfirmStringParsing(unittest.TestCase):
+    """直接调用 VM 类时 confirm='false' 不能被当成已确认。"""
+
+    def test_false_values_stay_in_preview(self):
+        for val in ("false", "False", "0", "no", "off", "", None, 0):
+            with self.subTest(val=val):
+                gate = VM._require_confirm("删除测试文件", val)
+                self.assertTrue(gate and gate.get("preview"))
+
+    def test_true_values_pass(self):
+        for val in (True, "true", "TRUE", "1", "yes", 1):
+            with self.subTest(val=val):
+                self.assertIsNone(VM._require_confirm("删除测试文件", val))
+
+    def test_guest_delete_not_executed_on_false_string(self):
+        from unittest import mock
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "x.vmx"}
+        vm._vmrun_raw = mock.Mock()
+        r = vm.guest_file_delete("C:\\x.txt", confirm="false")
+        self.assertTrue(r.get("preview"))
+        vm._vmrun_raw.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
