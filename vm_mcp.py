@@ -27,7 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vmcore import VM, Config, VMError
-from vmtunnel import McpTunnel, TunnelError, X64dbgBridge
+from vmtunnel import McpTunnel, TunnelError, X64dbgBridge, HttpDebuggerBridge
 
 SERVER_NAME = "vmware-workstation-mcp"
 SERVER_VERSION = "3.0.0"
@@ -327,7 +327,7 @@ TOOLS = [
     # ---- 网络 / Tools / 端口转发 ----
     {
         "name": "vm_net",
-        "description": "网络与 Tools：ip 取客户机IP(wait=true 可等待) / host_networks 列主机虚拟网络 / tools 查 VMware Tools 状态 / pf_list 列端口转发 / pf_set 添加端口转发 / pf_del 删除端口转发(需 confirm)。mcp_tunnel_* 转发客户机内 TCP 型 MCP（如 IDA Nexus）；x64dbg_bridge_* 为客户机 x64dbg-mcp 建 stdio→TCP 桥（默认 25132，宿主机直连）。",
+        "description": "网络与 Tools：ip 取客户机IP(wait=true 可等待) / host_networks 列主机虚拟网络 / tools 查 VMware Tools 状态 / pf_list 列端口转发 / pf_set 添加端口转发 / pf_del 删除端口转发(需 confirm)。mcp_tunnel_* 转发客户机内 TCP 型 MCP（如 IDA Nexus）；x64dbg_bridge_* 为客户机 x64dbg-mcp 建 stdio→TCP 桥（默认 25132，宿主机直连）；httpdbg_bridge_* 为客户机 HTTP Debugger MCP（exe 型 stdio）建桥（默认 25133），setup 可一键完成绿色版共享盘的 MCP 开关/服务/UI 准备并建桥。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -336,7 +336,9 @@ TOOLS = [
                                                       "mcp_tunnel_status", "mcp_tunnel_start",
                                                       "mcp_tunnel_stop",
                                                       "x64dbg_bridge_status", "x64dbg_bridge_start",
-                                                      "x64dbg_bridge_stop"]},
+                                                      "x64dbg_bridge_stop",
+                                                      "httpdbg_bridge_status", "httpdbg_bridge_start",
+                                                      "httpdbg_bridge_stop", "httpdbg_bridge_setup"]},
                 "wait": {"type": "boolean", "description": "ip 时是否等待客户机拿到 IP", "default": False},
                 "network": {"type": "string", "description": "虚拟网络名，如 vmnet8（pf_* 用）", "default": ""},
                 "protocol": {"type": "string", "description": "tcp/udp，默认 tcp", "default": "tcp"},
@@ -346,7 +348,8 @@ TOOLS = [
                 "description": {"type": "string", "default": ""},
                 "target_port": {"type": "integer", "description": "mcp_tunnel：客户机内 MCP 端口（默认 2513，IDA Nexus）", "default": 0},
                 "listen_port": {"type": "integer", "description": "mcp_tunnel：客户机 relay 监听端口（默认 25131）", "default": 0},
-                "bridge_port": {"type": "integer", "description": "x64dbg_bridge：客户机 stdio→TCP 桥接端口（默认 25132，宿主机直连）", "default": 0},
+                "bridge_port": {"type": "integer", "description": "x64dbg_bridge：客户机 stdio→TCP 桥接端口（默认 25132，宿主机直连）；httpdbg_bridge 默认 25133", "default": 0},
+                "command": {"type": "string", "description": "httpdbg_bridge：客户机 MCP exe 路径（默认 HTTPDebuggerMcp.exe）", "default": ""},
                 "confirm": {"type": "boolean", "description": "pf_set/pf_del 需传 true 才执行", "default": False},
             },
             "required": ["action"],
@@ -1128,6 +1131,29 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                         r = bridge.stop()
                     else:
                         return _text(f"未知 x64dbg_bridge 操作：{sub}", True)
+                except TunnelError as e:
+                    return _text(str(e), True)
+                return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
+            # httpdbg_bridge_*：客户机 HTTP Debugger MCP（exe 型 stdio）→TCP 桥接器，宿主机直连 25133。
+            if str(act).startswith("httpdbg_bridge_"):
+                ov = {}
+                if args.get("bridge_port"):
+                    ov["bridge_port"] = args["bridge_port"]
+                if args.get("command"):
+                    ov["command"] = args["command"]
+                try:
+                    bridge = HttpDebuggerBridge(vm, ov or None)
+                    sub = act[len("httpdbg_bridge_"):]
+                    if sub == "status":
+                        r = bridge.status()
+                    elif sub == "start":
+                        r = bridge.start(force=True)
+                    elif sub == "setup":
+                        r = bridge.setup()
+                    elif sub == "stop":
+                        r = bridge.stop()
+                    else:
+                        return _text(f"未知 httpdbg_bridge 操作：{sub}", True)
                 except TunnelError as e:
                     return _text(str(e), True)
                 return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))

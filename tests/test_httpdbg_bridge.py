@@ -1,0 +1,361 @@
+# -*- coding: utf-8 -*-
+"""HTTP Debugger MCP（exe 型 stdio）stdio→TCP 转发回归测试。
+
+覆盖：
+  1) mcp_stdio_bridge.py 的 command 模式：spawn 任意可执行文件路径 + 参数，
+     字节流双向透传、按行读取不阻塞（用本机 python + 假 MCP 脚本模拟 exe）。
+  2) HttpDebuggerBridge 配置校验 / UNC 路径 / 脚本发布 / start 脚本转义与校验分支。
+
+运行：python -m unittest tests.test_httpdbg_bridge -v
+"""
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from vmcore import Config, VM
+from vmtunnel import HttpDebuggerBridge, HTTPDBG_BRIDGE_DEFAULTS, TunnelError
+import vmtunnel
+
+BRIDGE = Path(__file__).resolve().parent.parent / "guest" / "mcp_stdio_bridge.py"
+
+
+def _cfg(root: Path, **extra):
+    d = {
+        "host_root": str(root / "share"),
+        "vmx": "x.vmx",
+        "guest_ip": "192.168.169.128",
+        "share": {"host_root": str(root / "share"),
+                  "guest_root": "Z:\\D\\v",
+                  "guest_root_unc": "\\\\vmware-host\\Shared Folders\\D\\v"},
+    }
+    d.update(extra)
+    return Config(d)
+
+
+def _free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+class TestCommandModeProtocol(unittest.TestCase):
+    """command 模式：把 mcp_stdio_bridge.py 指向一个假 exe，验证 stdio 透传。"""
+
+    def test_command_mode_line_roundtrip(self):
+        td = tempfile.TemporaryDirectory()
+        root = Path(td.name)
+        # 假 MCP server：读一行 JSON，回一行带同 id 的响应（模拟 HTTPDebuggerMcp.exe 的 stdio 行为）
+        fake = root / "fake_mcp_server.py"
+        fake.write_text(
+            "import sys, json\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if not line: continue\n"
+            "    o = json.loads(line)\n"
+            "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':o.get('id'),"
+            "'result':{'echo':o.get('id')}}) + '\\n')\n"
+            "    sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        port = _free_port()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(BRIDGE), "--listen-port", str(port),
+             "--bind-ip", "127.0.0.1", "--command", sys.executable,
+             "--cmd-arg", str(fake)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.time() + 5
+            s = None
+            while time.time() < deadline and s is None:
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=1)
+                except OSError:
+                    time.sleep(0.1)
+            self.assertIsNotNone(s, "桥接器未在 5s 内监听")
+            s.settimeout(5)
+            buf = b""
+            got = []
+            for wanted in (10, 11, 12):
+                s.sendall((json.dumps({"id": wanted, "method": "ping"}) + "\n").encode())
+                while len(got) < (wanted - 9):
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        if line.strip():
+                            got.append(json.loads(line))
+                    if len(got) < (wanted - 9):
+                        buf += s.recv(65536)
+            self.assertEqual([g["result"]["echo"] for g in got], [10, 11, 12])
+            s.close()
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            td.cleanup()
+
+    def test_bad_port_rejected(self):
+        # command 模式下 --listen-port 仍需校验 1~65535
+        r = subprocess.run(
+            [sys.executable, str(BRIDGE), "--listen-port", "0",
+             "--command", sys.executable],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r.returncode, 2)
+
+
+class TestHttpDebuggerBridge(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        (self.root / "share").mkdir(parents=True)
+        self.vm = VM(_cfg(self.root))
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_defaults(self):
+        b = HttpDebuggerBridge(self.vm)
+        self.assertEqual(b.cfg["bridge_port"], 25133)
+        self.assertEqual(b.cfg["bind_ip"], "0.0.0.0")
+        self.assertIn("HTTPDebuggerMcp.exe", b.cfg["command"])
+        self.assertEqual(b.cfg["remote_dir"], "httpdbg-mcp")
+
+    def test_override_port_and_command(self):
+        b = HttpDebuggerBridge(self.vm, {"bridge_port": 26001, "command": "C:\\my\\Mcp.exe"})
+        self.assertEqual(b.cfg["bridge_port"], 26001)
+        self.assertEqual(b.cfg["command"], "C:\\my\\Mcp.exe")
+
+    def test_invalid_port_rejected(self):
+        with self.assertRaises(TunnelError):
+            HttpDebuggerBridge(self.vm, {"bridge_port": 70000})
+        with self.assertRaises(TunnelError):
+            HttpDebuggerBridge(self.vm, {"bridge_port": "abc"})
+
+    def test_cmd_args_validated(self):
+        b = HttpDebuggerBridge(self.vm, {"cmd_args": ["--foo", "a b"]})
+        self.assertEqual(b.cfg["cmd_args"], ["--foo", "a b"])
+        with self.assertRaises(TunnelError):
+            HttpDebuggerBridge(self.vm, {"cmd_args": ["bad\nx"]})
+        with self.assertRaises(TunnelError):
+            HttpDebuggerBridge(self.vm, {"cmd_args": "not-a-list"})
+
+    def test_cmd_args_in_launch_script(self):
+        b = HttpDebuggerBridge(self.vm, {"cmd_args": ["--script", "D:\\my dir\\fake.py"]})
+        captured = {}
+        self.vm.run = lambda script, **kw: (captured.update(s=script) or {"ok": True, "output": "STARTED=1"})
+        self.vm._strip_markers = lambda s: s
+        self.vm._redact = lambda s: s
+        b.install = lambda **kw: {"ok": True}
+        b._guest_host = lambda: "192.168.169.128"
+        class FakeSock:
+            def __init__(self, *a): pass
+            def settimeout(self, *a): pass
+            def connect(self, *a): raise OSError("no")
+            def close(self): pass
+        with mock.patch.object(vmtunnel.socket, "socket", FakeSock):
+            b.start(timeout=1)
+        self.assertIn("--cmd-arg", captured["s"])
+        self.assertIn("--script", captured["s"])
+        self.assertIn("D:\\my dir\\fake.py", captured["s"])
+
+    def test_unc_paths(self):
+        b = HttpDebuggerBridge(self.vm)
+        self.assertTrue(b._bridge_remote().endswith("\\httpdbg-mcp\\mcp_stdio_bridge.py"))
+        self.assertTrue(b._log_remote().endswith("\\httpdbg-mcp\\bridge.log"))
+        self.assertEqual(b._guest_host(), "192.168.169.128")
+
+    def test_install_publishes_script(self):
+        b = HttpDebuggerBridge(self.vm)
+        r = b.install()
+        self.assertTrue(r.get("ok"), r)
+        published = self.root / "share" / "httpdbg-mcp" / "mcp_stdio_bridge.py"
+        self.assertTrue(published.is_file())
+        self.assertIn("command", published.read_text(encoding="utf-8"))
+
+    def test_start_script_has_command_and_checks(self):
+        """start 下发的脚本：含 --command、exe 存在检查、python 存在检查；路径经 _ps_literal 转义。"""
+        b = HttpDebuggerBridge(self.vm, {"command": "D:\\it's\\Mcp.exe"})
+        captured = {}
+        def fake_run(script, **kw):
+            captured["script"] = script
+            return {"ok": True, "output": "STARTED=1"}
+        self.vm.run = fake_run
+        self.vm._strip_markers = lambda s: s
+        self.vm._redact = lambda s: s
+        b.install = lambda **kw: {"ok": True}
+        b._guest_host = lambda: "192.168.169.128"
+        class FakeSock:
+            def __init__(self, *a): pass
+            def settimeout(self, *a): pass
+            def connect(self, *a): raise OSError("no listener")
+            def close(self): pass
+        with mock.patch.object(vmtunnel.socket, "socket", FakeSock):
+            b.start(timeout=1)
+        s = captured["script"]
+        self.assertIn("--command", s)
+        self.assertIn("NO_PYTHON", s)
+        self.assertIn("NO_EXE", s)
+        # 单引号路径必须被 _ps_literal 翻倍，不能裸拼
+        self.assertIn("it''s", s)
+        self.assertNotIn("it's\\Mcp.exe", s)
+
+    def test_start_missing_exe(self):
+        b = HttpDebuggerBridge(self.vm)
+        self.vm.run = lambda script, **kw: {"ok": True, "output": "NO_EXE"}
+        self.vm._strip_markers = lambda s: s
+        b.install = lambda **kw: {"ok": True}
+        r = b.start(timeout=1)
+        self.assertFalse(r["ok"])
+        self.assertIn("command", r["hint"])
+
+    def test_mcp_probe_success_and_error(self):
+        """端口可达不等于 MCP 可用：握手要识别 result 与 application_not_running。"""
+        b = HttpDebuggerBridge(self.vm)
+        good = {"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {}}}
+        bad = {"jsonrpc": "2.0", "id": 1, "error": {
+            "message": "HTTP Debugger MCP server is unavailable",
+            "data": {"category": "application_not_running"}}}
+
+        class FakeMcpSock:
+            def __init__(self, obj):
+                self.line = (json.dumps(obj, separators=(",", ":")) + "\n").encode()
+                self.sent = b""
+
+            def settimeout(self, *a):
+                pass
+
+            def sendall(self, data):
+                self.sent += data
+
+            def recv(self, n):
+                if self.line:
+                    out, self.line = self.line, b""
+                    return out
+                return b""
+
+            def close(self):
+                pass
+
+        for obj, ok, err in ((good, True, ""), (bad, False, "application_not_running")):
+            with mock.patch.object(vmtunnel.socket, "create_connection",
+                                   return_value=FakeMcpSock(obj)):
+                r = b._probe_mcp(timeout=1)
+            self.assertEqual(r["ok"], ok, r)
+            self.assertEqual(r["error"], err, r)
+
+    def test_mcp_hint_mapping(self):
+        self.assertIn("HTTPDebuggerUI.exe",
+                      HttpDebuggerBridge._mcp_hint("application_not_running"))
+        self.assertIn("McpServerEnabled",
+                      HttpDebuggerBridge._mcp_hint("mcp_disabled"))
+        self.assertIn("HttpDebuggerMcp",
+                      HttpDebuggerBridge._mcp_hint("pipe_unavailable"))
+        self.assertIn("MCP 握手失败", HttpDebuggerBridge._mcp_hint("other_error"))
+
+    def test_default_command_derived_from_share(self):
+        """未显式配置 command 时，从共享盘 UNC 推导客户机 exe 路径，避免误填本地 D:。"""
+        b = HttpDebuggerBridge(self.vm)
+        self.assertEqual(
+            b.cfg["command"],
+            r"\\vmware-host\Shared Folders\D\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe")
+
+    def test_setup_preflight_script(self):
+        b = HttpDebuggerBridge(self.vm)
+        s = b._guest_preflight_script()
+        self.assertIn("McpServerEnabled", s)
+        self.assertIn("sc.exe", s)
+        self.assertIn("HTTPDebuggerPro", s)
+        self.assertIn("HttpDebuggerMcp", s)
+        self.assertIn("HTTPDebuggerUI", s)
+
+    def test_setup_happy_path(self):
+        b = HttpDebuggerBridge(self.vm)
+        self.vm.run = lambda script, **kw: {
+            "ok": True, "output": "SERVICE=Running\nUI=RUNNING\nPIPE=OK\n"}
+        self.vm._strip_markers = lambda s: s
+        self.vm._redact = lambda s: s
+        b._launch_guest_ui = lambda **kw: {"ok": True, "ui": "x"}
+        b.start = lambda **kw: {"ok": True, "hint": "bridge ok"}
+        r = b.setup(timeout=1)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["preflight"]["SERVICE"], "Running")
+        self.assertEqual(r["preflight"]["UI"], "RUNNING")
+        self.assertEqual(r["preflight"]["PIPE"], "OK")
+        self.assertEqual(r["hint"], "bridge ok")
+
+    def test_setup_no_exe(self):
+        b = HttpDebuggerBridge(self.vm)
+        self.vm.run = lambda script, **kw: {"ok": True, "output": "NO_EXE\n"}
+        self.vm._strip_markers = lambda s: s
+        r = b.setup(timeout=1)
+        self.assertFalse(r["ok"])
+        self.assertIn("command", r["hint"])
+
+    def test_power_guard_short_circuits_when_vm_off(self):
+        """虚拟机没开机时立即返回明确提示，不去空等 agent/VNC 超时。"""
+        vmx = self.root / "real.vmx"
+        vmx.write_text("", encoding="utf-8")
+        self.vm.cfg["vmx"] = str(vmx)
+        self.vm.power = lambda action: {"ok": True, "state": "stopped"}
+        b = HttpDebuggerBridge(self.vm)
+        r = b.status()
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["power"], "stopped")
+        self.assertIn("power start", r["hint"])
+
+    def test_setup_waits_for_pipe_after_ui_launch(self):
+        """UI 冷启动后管道晚就绪：轮询等待，不能第一次失败就报错。"""
+        b = HttpDebuggerBridge(self.vm)
+        outs = iter([
+            "SERVICE=Running\nUI=STOPPED\nPIPE=FAIL\n",
+            "UI=RUNNING\nPIPE=FAIL\n",
+            "UI=RUNNING\nPIPE=OK\n",
+        ])
+        self.vm.run = lambda script, **kw: {"ok": True, "output": next(outs)}
+        self.vm._strip_markers = lambda s: s
+        self.vm._redact = lambda s: s
+        launched = []
+        b._launch_guest_ui = lambda **kw: (launched.append(1) or {"ok": True, "ui": "x"})
+        b.start = lambda **kw: {"ok": True, "hint": "bridge ok"}
+        r = b.setup(timeout=5)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["preflight"]["PIPE"], "OK")
+        self.assertEqual(len(launched), 1)
+
+    def test_preflight_trims_quoted_service_path(self):
+        b = HttpDebuggerBridge(self.vm)
+        self.assertIn("PathName.Trim", b._guest_preflight_script())
+
+    def test_launch_ui_retries_until_console_session_ready(self):
+        """刚开机控制台未登录时 -interactive 会失败，应重试而不是直接放弃。"""
+        b = HttpDebuggerBridge(self.vm)
+        self.vm.cfg["guest"] = {"user": "u", "password": "p"}
+        self.vm._redact = lambda s: s
+        fail = SimpleNamespace(
+            returncode=1, stdout="",
+            stderr="Error: The specified guest user must be logged in interactively")
+        ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch("vmcore.find_vmrun", return_value=Path(__file__)), \
+                mock.patch.object(vmtunnel.subprocess, "run", side_effect=[fail, ok]) as run, \
+                mock.patch.object(vmtunnel.time, "sleep"):
+            r = b._launch_guest_ui(timeout=10)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(run.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

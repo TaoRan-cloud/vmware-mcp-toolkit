@@ -19,8 +19,11 @@ loopback，宿主机无法直接连接；客户机虚拟网卡 IP（如 192.168.
 
 from __future__ import annotations
 
+import json
+import ntpath
 import re
 import socket
+import subprocess
 import threading
 import time
 
@@ -37,6 +40,25 @@ TUNNEL_DEFAULTS = {
     "bind_ip": "0.0.0.0",      # relay 在客户机的绑定地址
 }
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$")
+
+
+def _power_guard(vm) -> dict | None:
+    """虚拟机未开机时立即返回明确提示，避免桥接命令空等 agent/VNC 后误报。
+
+    只在真实配置了 vmx 文件时启用（单元测试用假的 x.vmx，不应触发）。
+    查询失败（unknown）时不阻断，交给原有通道逻辑处理。
+    """
+    from pathlib import Path
+    try:
+        if not Path(str((vm.cfg or {}).get("vmx") or "")).is_file():
+            return None
+        st = vm.power("status")
+    except Exception:
+        return None
+    if isinstance(st, dict) and st.get("ok") and st.get("state") == "stopped":
+        return {"ok": False, "power": "stopped",
+                "hint": "虚拟机未开机：先执行 vmctl power start（或 vm_power action='start'）再试"}
+    return None
 
 
 class TunnelError(VMError):
@@ -178,6 +200,9 @@ class McpTunnel:
 
     def status(self) -> dict:
         """探测隧道三要素：客户机 relay 监听、目标 MCP 端口、宿主机本地监听。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
         gh = self._guest_host()
         lp = self.cfg["listen_port"]
         result = {
@@ -226,6 +251,9 @@ class McpTunnel:
 
         force=True 时先停掉旧 relay 再启动——用于自动发现端口变化后刷新转发目标。
         """
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
         if force:
             self.stop(timeout=timeout)
         st = self.status()
@@ -283,6 +311,9 @@ class McpTunnel:
 
     def stop(self, timeout: float = 60) -> dict:
         """停止客户机 relay 进程（按脚本名 + 端口精确匹配）。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
         lp = self.cfg["listen_port"]
         script = (
             "$p = Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" "
@@ -452,6 +483,9 @@ class X64dbgBridge:
 
     def status(self, timeout: float = 30) -> dict:
         """探测桥接器：客户机进程 + 端口 + 宿主机可达性。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
         port = self.cfg["bridge_port"]
         gh = self._guest_host()
         result = {
@@ -468,7 +502,7 @@ class X64dbgBridge:
             "if ($p) { Write-Output 'RUNNING' } else { Write-Output 'STOPPED' }\n"
         )
         try:
-            r = self.vm.run(ps, timeout=timeout, no_direct=True)
+            r = self.vm.run(ps, timeout=timeout, no_direct=not self.vm.direct_available())
             out = self.vm._strip_markers(r.get("output", ""))
             result["guest_process"] = "RUNNING" in out
         except Exception:
@@ -494,6 +528,9 @@ class X64dbgBridge:
 
     def start(self, timeout: float = 60, force: bool = False) -> dict:
         """发布脚本并在客户机后台拉起桥接器（幂等）。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
         inst = self.install(timeout=timeout)
         if not inst.get("ok"):
             return inst
@@ -538,7 +575,7 @@ class X64dbgBridge:
             "Start-Sleep -Seconds 3\n"
             "Write-Output ('STARTED=' + $res.ProcessId)\n"
         )
-        r = self.vm.run(check, timeout=timeout, no_direct=True)
+        r = self.vm.run(check, timeout=timeout, no_direct=not self.vm.direct_available())
         out = self.vm._strip_markers(r.get("output", ""))
         if "NO_PYTHON" in out:
             return {"ok": False, "hint": f"客户机未找到 Python：{py}；请配置 x64dbg_bridge.python"}
@@ -570,6 +607,9 @@ class X64dbgBridge:
 
     def stop(self, timeout: float = 30) -> dict:
         """停止客户机桥接器进程。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
         port = self.cfg["bridge_port"]
         script = (
             "$p = Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
@@ -579,10 +619,475 @@ class X64dbgBridge:
             "foreach ($x in $p) { try { Stop-Process -Id $x.ProcessId -Force -ErrorAction Stop; $killed++ } catch {} }\n"
             "Write-Output ('KILLED=' + $killed)\n"
         )
-        r = self.vm.run(script, timeout=timeout, no_direct=True)
+        r = self.vm.run(script, timeout=timeout, no_direct=not self.vm.direct_available())
+        out = self.vm._strip_markers(r.get("output", ""))
+        return {"ok": r.get("ok", False), "output": self.vm._redact(out.strip())}
+
+
+# ---------------------------------------------------------------------------
+# HttpDebuggerBridge：把「独立 exe 型」stdio MCP（HTTP Debugger MCP Bridge）
+# 通过 mcp_stdio_bridge.py 的 command 模式暴露成 TCP，宿主机 MCP 客户端直连。
+# 与 X64dbgBridge 的差别：后者 spawn `python -m mcp_server.server`，本类 spawn
+# 一个任意 exe（--command），无需客户机装 Python 包/模块。
+# ---------------------------------------------------------------------------
+
+HTTPDBG_BRIDGE_DEFAULTS = {
+    "bridge_port": 25133,        # 客户机桥接器监听端口（宿主机直连，避开 x64dbg 25132）
+    "bind_ip": "0.0.0.0",
+    "python": "C:\\Python312\\python.exe",  # 客户机 python.exe，用于运行桥接脚本
+    "command": r"D:\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe",
+    "cmd_args": [],              # 传给 command 的参数列表（默认空）
+    "remote_dir": "httpdbg-mcp",  # 共享盘下存放桥接脚本/日志的子目录
+}
+
+
+class HttpDebuggerBridge:
+    """管理客户机内任意 exe 型 stdio MCP 的 stdio→TCP 桥接器。
+
+    典型目标：HTTP Debugger 的 HTTPDebuggerMcp.exe（v10 MCP Bridge，stdio）。
+    客户机需已运行 HTTP Debugger 并启用其 MCP；桥接器只负责把 exe 的 stdio
+    透传到 TCP，不解析 MCP 报文。
+    """
+
+    def __init__(self, vm: VM, config=None):
+        if not isinstance(vm, VM):
+            raise TunnelError("HttpDebuggerBridge 需要一个 VM 实例")
+        self.vm = vm
+        self.cfg = dict(HTTPDBG_BRIDGE_DEFAULTS)
+        raw = config if isinstance(config, dict) else (
+            (vm.cfg or {}).get("httpdbg_bridge") if isinstance(vm.cfg, dict) else None) or {}
+        for k in ("command", "remote_dir", "python"):
+            if k in raw and isinstance(raw[k], str) and raw[k].strip():
+                self.cfg[k] = raw[k].strip()
+        if not str(raw.get("command") or "").strip():
+            # 未显式配置 command 时，从 share.guest_root_unc 推导客户机共享 D 盘路径。
+            # 绿色版 HTTP Debugger 就在共享盘根目录的 Program Files 下，避免用户
+            # 把宿主机 D:\ 路径误填到客户机导致 NO_EXE。
+            share = (vm.cfg or {}).get("share") or {}
+            unc = share.get("guest_root_unc") if isinstance(share, dict) else None
+            if isinstance(unc, str) and unc.strip():
+                parent = unc.strip().rstrip("\\").rsplit("\\", 1)[0]
+                if parent:
+                    self.cfg["command"] = (
+                        parent + "\\Program Files\\HTTP Debugger\\HTTPDebuggerMcp.exe")
+        if "bridge_port" in raw:
+            self.cfg["bridge_port"] = _port(raw["bridge_port"], "httpdbg_bridge.bridge_port")
+        if "bind_ip" in raw:
+            self.cfg["bind_ip"] = _host(raw["bind_ip"], "httpdbg_bridge.bind_ip")
+        # cmd_args：exe 的参数列表。拒绝非字符串/控制字符，避免注入 PowerShell。
+        if "cmd_args" in raw:
+            ca = raw["cmd_args"]
+            if isinstance(ca, (list, tuple)) and all(
+                    isinstance(x, str) and "\n" not in x and "\r" not in x and "\x00" not in x
+                    for x in ca):
+                self.cfg["cmd_args"] = [str(x) for x in ca]
+            else:
+                raise TunnelError("httpdbg_bridge.cmd_args 必须是无控制字符的字符串列表")
+
+    def _unc(self) -> str:
+        share = self.vm.cfg.get("share") or {}
+        unc = share.get("guest_root_unc")
+        if not unc:
+            raise TunnelError("share.guest_root_unc 未配置，无法定位共享盘")
+        return f"{unc}\\{self.cfg['remote_dir']}"
+
+    def _bridge_remote(self) -> str:
+        return f"{self._unc()}\\mcp_stdio_bridge.py"
+
+    def _log_remote(self) -> str:
+        return f"{self._unc()}\\bridge.log"
+
+    def _guest_host(self) -> str:
+        h = (self.vm.cfg or {}).get("guest_ip")
+        if not h:
+            raise TunnelError("未配置 guest_ip，无法从宿主机连接桥接端口")
+        return _host(str(h), "guest_ip")
+
+    @staticmethod
+    def _mcp_hint(error: str) -> str:
+        """把 MCP 握手的错误分类翻译成可执行的排查建议。"""
+        hints = {
+            "application_not_running":
+                "客户机 HTTP Debugger 未运行：从共享 D 盘启动 HTTPDebuggerUI.exe，"
+                "并确认 HTTPDebuggerPro 服务正在运行",
+            "mcp_disabled":
+                "客户机 MCP 未启用：设置 "
+                r"HKCU\SOFTWARE\MadeForNet\HTTPDebuggerPro\Settings\McpServerEnabled=1"
+                " 后重启 HTTPDebuggerUI.exe",
+            "pipe_unavailable":
+                "MCP 命名管道 \\\\.\\pipe\\HttpDebuggerMcp 不可用："
+                "确认 UI 与服务运行在同一 Windows 账户下",
+            "pipe_busy":
+                "MCP 管道被占用：关闭其他 MCP 客户端后重试",
+        }
+        return hints.get(error, f"MCP 握手失败：{error}")
+
+    def _probe_mcp(self, timeout: float = 4.0) -> dict:
+        """对已监听的桥接端口做一次 MCP initialize 握手。
+
+        端口可达不代表 MCP 可用：HTTP Debugger 未启动、MCP 开关关闭、命名管道
+        被占用时，桥接器仍会接受 TCP 连接，但 exe 会返回 application_not_running
+        等 JSON-RPC 错误。这里主动握手一次，返回分类错误供 start/status 提示。
+        """
+        gh = self._guest_host()
+        try:
+            s = socket.create_connection((gh, self.cfg["bridge_port"]), timeout=timeout)
+        except OSError as e:
+            return {"ok": False, "error": f"connect_failed: {_brief(e)}"}
+        s.settimeout(timeout)
+        req = {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                       "clientInfo": {"name": "vmctl-httpdbg-probe", "version": "1"}},
+        }
+        try:
+            s.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8"))
+            buf = b""
+            deadline = time.time() + timeout
+            while time.time() < deadline and b"\n" not in buf:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            line = buf.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+            if not line:
+                return {"ok": False, "error": "no_response"}
+            resp = json.loads(line)
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"probe_failed: {_brief(e)}"}
+        finally:
+            s.close()
+        if isinstance(resp, dict) and "result" in resp:
+            return {"ok": True, "error": ""}
+        err = resp.get("error") or {} if isinstance(resp, dict) else {}
+        data = err.get("data") or {} if isinstance(err, dict) else {}
+        category = data.get("category") if isinstance(data, dict) else None
+        return {"ok": False, "error": str(category or err.get("message") or "mcp_error")}
+
+    def install(self, timeout: float = 60) -> dict:
+        """把桥接脚本从项目 guest/ 发布到共享盘。"""
+        from pathlib import Path
+        guest_src = Path(__file__).resolve().parent / "guest" / "mcp_stdio_bridge.py"
+        if not guest_src.is_file():
+            return {"ok": False, "hint": "找不到 guest/mcp_stdio_bridge.py"}
+        dst_dir = self.vm.host_root / self.cfg["remote_dir"]
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / "mcp_stdio_bridge.py"
+            data = guest_src.read_bytes()
+            if not dst.is_file() or dst.read_bytes() != data:
+                self.vm._write_bytes_atomic(dst, data)
+            return {"ok": True, "remote": self._bridge_remote(),
+                    "hint": "桥接脚本已发布到共享盘；客户机需已运行 HTTP Debugger 并启用 MCP"}
+        except OSError as e:
+            return {"ok": False, "hint": f"发布桥接脚本失败：{e}"}
+
+    def status(self, timeout: float = 30) -> dict:
+        """探测桥接器：客户机进程 + 端口 + 宿主机可达性 + MCP 握手健康度。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
+        port = self.cfg["bridge_port"]
+        gh = self._guest_host()
+        result = {
+            "ok": False,
+            "endpoint": f"{gh}:{port}",
+            "guest_process": False,
+            "host_reachable": False,
+            "mcp_ok": False,
+            "mcp_error": "",
+            "hint": "",
+        }
+        ps = (
+            "$p = Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
+            "| Where-Object { $_.CommandLine -like '*mcp_stdio_bridge.py*' -and "
+            f" $_.CommandLine -like '*--listen-port {port}*' }}\n"
+            "if ($p) { Write-Output 'RUNNING' } else { Write-Output 'STOPPED' }\n"
+        )
+        try:
+            r = self.vm.run(ps, timeout=timeout, no_direct=not self.vm.direct_available())
+            out = self.vm._strip_markers(r.get("output", ""))
+            result["guest_process"] = "RUNNING" in out
+        except Exception:
+            pass
+        s = socket.socket()
+        s.settimeout(2.0)
+        try:
+            s.connect((gh, port))
+            result["host_reachable"] = True
+        except OSError:
+            pass
+        finally:
+            s.close()
+        if not result["host_reachable"]:
+            result["ok"] = False
+            if result["guest_process"]:
+                result["hint"] = "客户机桥接进程在跑但宿主机连不上：检查 guest_ip/防火墙"
+            else:
+                result["hint"] = "桥接器未启动：先执行 httpdbg start"
+            return result
+        probe = self._probe_mcp(timeout=min(timeout, 5.0))
+        result["mcp_ok"] = bool(probe.get("ok"))
+        result["mcp_error"] = str(probe.get("error") or "")
+        result["ok"] = result["mcp_ok"]
+        if result["ok"]:
+            result["hint"] = (f"桥接就绪：MCP 客户端连接 http://{gh}:{port} "
+                              "（stdio-over-TCP，换行分隔 JSON-RPC）")
+        else:
+            result["hint"] = self._mcp_hint(result["mcp_error"])
+        return result
+
+    def start(self, timeout: float = 60, force: bool = False) -> dict:
+        """发布脚本并在客户机后台拉起桥接器（幂等）。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
+        inst = self.install(timeout=timeout)
+        if not inst.get("ok"):
+            return inst
+        port = self.cfg["bridge_port"]
+        command = self.cfg["command"]
+        py = self.cfg["python"]
+        bridge = self._bridge_remote()
+        log = self._log_remote()
+        bind = self.cfg["bind_ip"]
+        py_lit = self.vm._ps_literal(py)
+        cmd_lit = self.vm._ps_literal(command)
+        check = (
+            "$p = Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
+            "| Where-Object { $_.CommandLine -like '*mcp_stdio_bridge.py*' -and "
+            f" $_.CommandLine -like '*--listen-port {port}*' }}\n"
+        )
+        if force:
+            check += (
+                "foreach ($x in $p) { Stop-Process -Id $x.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+                "Start-Sleep -Seconds 1\n"
+            )
+        else:
+            check += "if ($p) { Write-Output 'ALREADY'; exit 0 }\n"
+        # python 与 exe 路径可能含空格/单引号，统一用 _ps_literal 转义。
+        # launch_cmd 整段再包一层 _ps_literal，交给 WMI Create 时保持为单一命令行。
+        # cmd_args：每个参数作为桥接器的 --cmd-arg 传入。Windows CreateProcess
+        # 命令行里用双引号包裹参数，值内的双引号用反斜杠转义（\"）。
+        arg_parts = ""
+        for value in self.cfg.get("cmd_args") or []:
+            safe = value.replace('"', '\\"')
+            arg_parts += f' --cmd-arg "{safe}"'
+        launch_cmd = (
+            f'"{py}" "{bridge}" --listen-port {port} '
+            f'--command "{command}"{arg_parts} --bind-ip {bind} --log-file "{log}"'
+        )
+        lit = self.vm._ps_literal(launch_cmd)
+        check += (
+            f"if (-not (Test-Path -LiteralPath {py_lit})) {{ Write-Output 'NO_PYTHON'; exit 0 }}\n"
+            f"if (-not (Test-Path -LiteralPath {cmd_lit})) {{ Write-Output 'NO_EXE'; exit 0 }}\n"
+            f"$cmdline = {lit}\n"
+            "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            "-Arguments @{ CommandLine = $cmdline }\n"
+            "Start-Sleep -Seconds 2\n"
+            "Write-Output ('STARTED=' + $res.ProcessId)\n"
+        )
+        r = self.vm.run(check, timeout=timeout, no_direct=not self.vm.direct_available())
+        out = self.vm._strip_markers(r.get("output", ""))
+        if "NO_PYTHON" in out:
+            return {"ok": False, "hint": f"客户机未找到 Python：{py}；请配置 httpdbg_bridge.python"}
+        if "NO_EXE" in out:
+            return {"ok": False, "hint": f"客户机未找到 MCP exe：{command}；请配置 httpdbg_bridge.command"}
+        gh = self._guest_host()
+        deadline = time.time() + 12
+        reachable = False
+        while time.time() < deadline:
+            s = socket.socket()
+            s.settimeout(1.0)
+            try:
+                s.connect((gh, port))
+                reachable = True
+            except OSError:
+                pass
+            finally:
+                s.close()
+            if reachable:
+                break
+            time.sleep(0.3)
+        probe = {"ok": False, "error": "not_reachable"} if not reachable else self._probe_mcp()
+        return {
+            "ok": bool(reachable and probe.get("ok")),
+            "reachable": bool(reachable),
+            "mcp_ok": bool(probe.get("ok")),
+            "mcp_error": str(probe.get("error") or ""),
+            "endpoint": f"{gh}:{port}",
+            "launch_output": self.vm._redact(out.strip()),
+            "hint": (f"桥接就绪：MCP 客户端连接 http://{gh}:{port}" if probe.get("ok") else
+                     (self._mcp_hint(str(probe.get("error") or "")) if reachable else
+                      "启动命令已下发但端口未监听，检查 bridge.log 及 HTTP Debugger 是否已启用 MCP")),
+        }
+
+    def _guest_preflight_script(self) -> str:
+        """客户机预检：MCP 开关、服务路径/状态、UI 进程、命名管道。"""
+        command = self.cfg["command"]
+        base_dir = ntpath.dirname(command)
+        svc_exe = ntpath.join(base_dir, "HTTPDebuggerSvc.exe")
+        cmd_lit = self.vm._ps_literal(command)
+        svc_lit = self.vm._ps_literal(svc_exe)
+        lines = [
+            f"$mcp={cmd_lit}",
+            f"$svc={svc_lit}",
+            "if (-not (Test-Path -LiteralPath $mcp)) { Write-Output 'NO_EXE'; exit 0 }",
+            "$reg='HKCU:\\SOFTWARE\\MadeForNet\\HTTPDebuggerPro\\Settings'",
+            "New-Item -Path $reg -Force | Out-Null",
+            "New-ItemProperty -Path $reg -Name McpServerEnabled -Value 1 "
+            "-PropertyType DWord -Force | Out-Null",
+            "$s=Get-WmiObject Win32_Service -Filter \"Name='HTTPDebuggerPro'\"",
+            "if (-not $s) { Write-Output 'SERVICE=MISSING' } else {",
+            "  $bp='\"' + $svc + '\"'",
+            "  if ($s.PathName.Trim('\"') -ne $svc) {",
+            "    & sc.exe config HTTPDebuggerPro binPath= $bp | Out-Null",
+            "    Write-Output 'SERVICE_PATH_FIXED'",
+            "  }",
+            "  if ($s.State -ne 'Running') {",
+            "    Start-Service -Name HTTPDebuggerPro -ErrorAction SilentlyContinue",
+            "    Start-Sleep -Seconds 2",
+            "    $s=Get-WmiObject Win32_Service -Filter \"Name='HTTPDebuggerPro'\"",
+            "  }",
+            "  Write-Output ('SERVICE=' + $s.State)",
+            "}",
+            "$u=Get-Process -Name HTTPDebuggerUI -ErrorAction SilentlyContinue",
+            "if ($u) { Write-Output 'UI=RUNNING' } else { Write-Output 'UI=STOPPED' }",
+            "try {",
+            "  $c=New-Object System.IO.Pipes.NamedPipeClientStream('.','HttpDebuggerMcp',"
+            "[System.IO.Pipes.PipeDirection]::InOut)",
+            "  $c.Connect(1500)",
+            "  if ($c.IsConnected) { Write-Output 'PIPE=OK' } else { Write-Output 'PIPE=FAIL' }",
+            "  $c.Close()",
+            "} catch { Write-Output 'PIPE=FAIL' }",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _pipe_check_script() -> str:
+        """轻量复查：只看 UI 进程与 MCP 命名管道，不重复写注册表/服务。"""
+        return (
+            "try {\n"
+            "  $c=New-Object System.IO.Pipes.NamedPipeClientStream('.','HttpDebuggerMcp',"
+            "[System.IO.Pipes.PipeDirection]::InOut)\n"
+            "  $c.Connect(1000)\n"
+            "  if ($c.IsConnected) { Write-Output 'PIPE=OK' } else { Write-Output 'PIPE=FAIL' }\n"
+            "  $c.Close()\n"
+            "} catch { Write-Output 'PIPE=FAIL' }\n"
+            "$u=Get-Process -Name HTTPDebuggerUI -ErrorAction SilentlyContinue\n"
+            "if ($u) { Write-Output 'UI=RUNNING' } else { Write-Output 'UI=STOPPED' }\n"
+        )
+
+    def _launch_guest_ui(self, timeout: float = 30) -> dict:
+        """用 VMware 交互会话从共享盘拉起绿色版 UI（不复制文件）。"""
+        command = self.cfg["command"]
+        ui_exe = ntpath.join(ntpath.dirname(command), "HTTPDebuggerUI.exe")
+        g = self.vm.cfg.get("guest") or {}
+        if not isinstance(g, dict) or not g.get("user") or not g.get("password"):
+            return {"ok": False, "hint": "未配置 guest 凭据，无法交互启动 UI；"
+                    "请在客户机手动运行共享盘上的 HTTPDebuggerUI.exe"}
+        try:
+            from vmcore import find_vmrun
+            vmrun = find_vmrun()
+        except Exception as e:
+            return {"ok": False, "hint": f"找不到 vmrun：{_brief(e)}"}
+        if not vmrun.is_file():
+            return {"ok": False, "hint": "找不到 vmrun，无法启动客户机 UI"}
+        vmx = str(self.vm.cfg.get("vmx") or "")
+        cmd = [str(vmrun), "-T", "ws", "-gu", str(g["user"]), "-gp", str(g["password"]),
+               "runProgramInGuest", vmx, "-interactive", "-noWait", ui_exe]
+        deadline = time.time() + min(timeout, 20)
+        last_raw = ""
+        while time.time() < deadline:
+            try:
+                p = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                                   timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return {"ok": False, "hint": "启动客户机 UI 超时；检查 VMware 窗口/登录会话"}
+            except OSError as e:
+                return {"ok": False, "hint": f"启动客户机 UI 失败：{_brief(e)}"}
+            raw = self.vm._redact(((p.stdout or "") + (p.stderr or "")).strip())
+            if p.returncode == 0:
+                return {"ok": True, "ui": ui_exe, "raw": raw}
+            if "logged in interactively" not in raw.lower():
+                return {"ok": False, "hint": f"启动客户机 UI 失败：{raw or 'vmrun 返回非零'}"}
+            # 客户机刚开机时控制台会话还没完成登录，vmrun -interactive 会报这个错。
+            # 等一会儿再试，避免用户手动重复执行 setup。
+            last_raw = raw
+            time.sleep(2)
+        return {"ok": False,
+                "hint": "客户机控制台会话尚未就绪（vmrun -interactive 要求用户已登录）；"
+                        "确认 guest 已登录后重试 setup。" + (last_raw[:200] if last_raw else "")}
+
+    def setup(self, timeout: float = 90, start_ui: bool = True) -> dict:
+        """绿色版共享 D 盘一键准备：开 MCP 开关 → 修服务路径 → 起服务/UI → 建桥。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
+        try:
+            r = self.vm.run(self._guest_preflight_script(), timeout=timeout, no_direct=not self.vm.direct_available())
+            out = self.vm._strip_markers(r.get("output", ""))
+        except Exception as e:
+            return {"ok": False, "hint": f"客户机预检失败：{_brief(e)}"}
+        pre = {}
+        for key in ("SERVICE", "UI", "PIPE"):
+            m = re.search(rf"^{key}=([A-Za-z_]+)$", out, re.M)
+            pre[key] = m.group(1) if m else "UNKNOWN"
+        pre["path_fixed"] = "SERVICE_PATH_FIXED" in out
+        if "NO_EXE" in out:
+            return {"ok": False, "preflight": pre,
+                    "hint": f"客户机找不到 MCP exe：{self.cfg['command']}；"
+                            "请配置 httpdbg_bridge.command"}
+        steps = []
+        if start_ui and pre["UI"] == "STOPPED":
+            launched = self._launch_guest_ui(timeout=min(timeout, 30))
+            steps.append(launched)
+            if not launched.get("ok"):
+                return {"ok": False, "preflight": pre, "steps": steps,
+                        "hint": launched.get("hint", "启动客户机 UI 失败")}
+            # UI 冷启动后命名管道可能晚几秒才就绪，轮询等待，避免竞态误报失败。
+            deadline = time.time() + min(timeout, 15)
+            while time.time() < deadline:
+                try:
+                    r2 = self.vm.run(self._pipe_check_script(), timeout=min(timeout, 10),
+                                     no_direct=not self.vm.direct_available())
+                    out2 = self.vm._strip_markers(r2.get("output", ""))
+                except Exception:
+                    out2 = ""
+                if "PIPE=OK" in out2:
+                    pre["PIPE"] = "OK"
+                    if "UI=RUNNING" in out2:
+                        pre["UI"] = "RUNNING"
+                    break
+                time.sleep(1)
+        bridge = self.start(force=True, timeout=timeout)
+        steps.append({"ok": bool(bridge.get("ok")), "bridge": bridge})
+        ok = bool(bridge.get("ok")) and pre["SERVICE"] == "Running" and pre["PIPE"] == "OK"
+        hint = bridge.get("hint") or ""
+        if not ok and not hint:
+            hint = (f"预检结果：SERVICE={pre['SERVICE']} UI={pre['UI']} PIPE={pre['PIPE']}；"
+                    "确认绿色版服务与 MCP 开关已启用")
+        return {"ok": ok, "preflight": pre, "steps": steps, "hint": hint}
+
+    def stop(self, timeout: float = 30) -> dict:
+        """停止客户机桥接器进程。"""
+        guard = _power_guard(self.vm)
+        if guard:
+            return guard
+        port = self.cfg["bridge_port"]
+        script = (
+            "$p = Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" "
+            "| Where-Object { $_.CommandLine -like '*mcp_stdio_bridge.py*' -and "
+            f" $_.CommandLine -like '*--listen-port {port}*' }}\n"
+            "$killed = 0\n"
+            "foreach ($x in $p) { try { Stop-Process -Id $x.ProcessId -Force -ErrorAction Stop; $killed++ } catch {} }\n"
+            "Write-Output ('KILLED=' + $killed)\n"
+        )
+        r = self.vm.run(script, timeout=timeout, no_direct=not self.vm.direct_available())
         out = self.vm._strip_markers(r.get("output", ""))
         return {"ok": r.get("ok", False), "output": self.vm._redact(out.strip())}
 
 
 __all__ = ["McpTunnel", "TunnelError", "normalize_tunnel_config", "TUNNEL_DEFAULTS",
-           "X64dbgBridge", "X64DBG_BRIDGE_DEFAULTS"]
+           "X64dbgBridge", "X64DBG_BRIDGE_DEFAULTS",
+           "HttpDebuggerBridge", "HTTPDBG_BRIDGE_DEFAULTS"]

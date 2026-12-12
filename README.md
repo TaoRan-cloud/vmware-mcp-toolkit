@@ -2104,6 +2104,90 @@ TCP relay 转发即可（比旧 stdio 桥更简单）。
    实测已拿到 23 工具与 guest x64dbg 的真实状态（全链路：宿主机 25132 →
    guest relay 25131 → guest 插件 27042）。
 
+### 宿主机连接客户机内的 HTTP Debugger MCP（exe 型 stdio-over-TCP 桥）
+
+HTTP Debugger（v10）自带一个独立 MCP Bridge 可执行文件
+`HTTPDebuggerMcp.exe`（FileDescription = "HTTP Debugger MCP Bridge"，stdio 传输）。
+它和 x64dbg 的 Python 模块不同，是**单个 exe**，因此 `mcp_stdio_bridge.py`
+新增了 `--command` 模式：spawn 任意可执行文件、把它的 stdio 字节流透传到 TCP，
+无需客户机安装 Python MCP 包。
+
+**主机实测**（HTTP Debugger 正在运行且已启用 MCP）：
+```bash
+# 主机直接把 exe 的 stdio 桥成 TCP（端口 25133）
+python guest/mcp_stdio_bridge.py --listen-port 25133 --bind-ip 127.0.0.1 \
+    --command "D:\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe"
+# 另一终端用 MCP 客户端连 127.0.0.1:25133：initialize / tools/list / tools/call 全通，
+# 实测拿到 8 个工具（get_capture_status / list_transactions / get_transaction /
+# export_as_curl / search_transactions / list_endpoints / get_session_stats / diagnose_capture），
+# get_capture_status 返回真实抓包统计（transactionCount 等）。
+```
+若只是主机本机使用，也可以让 MCP 客户端**直接**以 stdio 方式 spawn 该 exe，无需桥接器：
+```json
+{"mcpServers":{"http-debugger":{"command":"D:\\Program Files\\HTTP Debugger\\HTTPDebuggerMcp.exe","args":[]}}}
+```
+
+**转发到宿主机**（虚拟机里的 HTTP Debugger MCP 供宿主机客户端使用）：
+```bash
+python vmctl.py httpdbg config              # 查看配置（端口/命令/python）
+python vmctl.py httpdbg setup               # 绿色版共享盘一键准备：MCP 开关/服务/UI/桥接
+python vmctl.py httpdbg start --force       # 发布桥接脚本 + 客户机后台拉起（幂等）
+python vmctl.py httpdbg status              # 探测进程、端口，并做一次 MCP initialize 握手
+python vmctl.py httpdbg stop                # 停止桥接器
+```
+默认监听客户机 `0.0.0.0:25133`，宿主机连 `http://<guest_ip>:25133`。
+可用 `--bridge-port` / `--command` / `--python` 覆盖；`--command` 必须是客户机上的
+exe 路径。若 exe 需要启动参数，用可重复的 `--cmd-arg` 传入（如
+`--cmd-arg "--port=1234" --cmd-arg "C:\path with space\x.py"`，带空格的参数整体作为一个值）；
+配置里对应 `httpdbg_bridge.cmd_args`（字符串列表，禁控制字符）。
+前置条件：客户机已运行 HTTP Debugger 并启用其 MCP 服务。
+`start` 返回 `NO_PYTHON`（客户机缺 Python）或 `NO_EXE`（客户机找不到 MCP exe）时，
+按提示修正 `httpdbg_bridge.python` / `httpdbg_bridge.command` 配置。
+
+`status` / `start` 现在同时返回 `reachable`（TCP 可达）、`mcp_ok`（MCP 握手成功）和
+`mcp_error`（失败分类）。端口通但 MCP 不可用时，`ok=false` 且 `hint` 会给出可执行建议：
+`application_not_running`（应用/服务未运行）、`mcp_disabled`（MCP 开关未开）、
+`pipe_unavailable`（命名管道不可用）、`pipe_busy`（管道被其他客户端占用）。
+
+#### 绿色版 + 共享 D 盘实测（无需复制文件）
+
+客户机可直接访问宿主机共享 D 盘 `\\vmware-host\Shared Folders\D`，所以 `--command`
+要用 UNC 路径，而不是客户机本地 `D:\...`：
+```bash
+python vmctl.py httpdbg start --command '\\vmware-host\Shared Folders\D\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe' --force
+```
+绿色版目录里的 `!安装驱动.bat` 负责装服务并注册浏览器 DLL。若客户机里
+`HTTPDebuggerPro` 服务指向本地不存在的 `D:\Program Files\...`（服务起不来），
+把服务路径改到共享盘并启动：
+```powershell
+sc.exe config HTTPDebuggerPro binPath= "\\vmware-host\Shared Folders\D\Program Files\HTTP Debugger\HTTPDebuggerSvc.exe"
+Start-Service HTTPDebuggerPro
+```
+MCP 开关不是常见的 `TmMcpOn`，而是
+`HKCU\SOFTWARE\MadeForNet\HTTPDebuggerPro\Settings\McpServerEnabled`（DWORD，设为 1）；
+改完要重启 `HTTPDebuggerUI.exe`。绿色版 UI 可从共享盘用 VMware 交互会话拉起
+（`vmrun runProgramInGuest <vmx> -interactive -noWait <UNC 路径>`，需 `-gu/-gp`）。
+确认命名管道 `\\.\pipe\HttpDebuggerMcp` 可连接后，再跑 `httpdbg status`。
+
+实测结果：客户机 UI（Session 1）+ `HTTPDebuggerPro` 服务（Session 0）+ 共享盘 MCP exe，
+宿主机连 `192.168.169.128:25133`，`initialize` 成功、`tools/list` 返回 8 个工具，
+`get_capture_status` 返回 `capturing=true`（新会话 `transactionCount=0`）。
+
+`httpdbg setup` 会把上面的绿色版步骤一次做完：写 `McpServerEnabled=1`、修正
+`HTTPDebuggerPro` 服务路径并启动、按需从共享盘交互拉起 UI、等待命名管道，再建桥。
+返回中的 `preflight` 给出 `SERVICE` / `UI` / `PIPE` / `path_fixed` 的实际结果；
+未配置 `--command` 时会从 `share.guest_root_unc` 自动推导共享盘上的 exe 路径。
+客户机执行已改为**直连通道优先**（配置了 guest 凭据时用 vmrun 直连，代理心跳过期
+也不会导致 `setup/status/start/stop` 全链路失败），直连不可用时再回退代理/VNC。
+
+所有转发命令（`mcpbridge` / `x64dbg` / `httpdbg`）在执行客户机操作前会先查电源：
+vmx 存在且虚拟机为 `stopped` 时立即返回 `power=stopped` 与明确提示（实测 0.6 秒），
+不再空等代理/VNC 超时后给出误导性错误。刚开机时若控制台会话尚未完成登录，
+`setup` 会自动等待并重试交互启动 UI；UI 起好后命名管道晚就绪也会轮询等待（最多 15 秒）。
+
+MCP 工具入口（`vm_net` 的 action）：`httpdbg_bridge_status` / `httpdbg_bridge_start`
+/ `httpdbg_bridge_stop` / `httpdbg_bridge_setup`，可选参数 `bridge_port`、`command`。
+
 ### 注意事项
 
 - `vmctl power start` 用 `nogui` 启动，VMware GUI 里看不到虚拟机标签页，但虚拟机

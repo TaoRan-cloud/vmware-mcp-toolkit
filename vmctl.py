@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vmcore import VM, Config, VMError, VNCUnavailable
 from vmtunnel import (McpTunnel, TunnelError, normalize_tunnel_config,
-                      X64dbgBridge)
+                      X64dbgBridge, HttpDebuggerBridge)
 
 # CLI 数值参数只接受 ASCII 十进制浮点格式。float() 本身会接受全角/阿拉伯数字
 # （float('１２３')==123.0），与 MCP 层的 ASCII-only 校验不一致——同一输入
@@ -754,6 +754,41 @@ def cmd_x64dbg(vm: VM, a):
     return 0 if r.get("ok") else 2
 
 
+def cmd_httpdbg(vm: VM, a):
+    """管理客户机内 exe 型 stdio MCP（HTTP Debugger）的 stdio→TCP 桥接器。"""
+    overrides = {}
+    for k in ("bridge_port", "bind_ip", "python", "command", "remote_dir"):
+        v = getattr(a, k, None)
+        if v is not None:
+            overrides[k] = v
+    cmd_args = getattr(a, "cmd_arg", None)
+    if cmd_args:
+        overrides["cmd_args"] = cmd_args
+    bridge = HttpDebuggerBridge(vm, overrides or None)
+    act = str(a.action).strip().lower()
+    if act == "status":
+        r = bridge.status()
+    elif act == "start":
+        r = bridge.start(force=getattr(a, "force", False))
+    elif act == "setup":
+        r = bridge.setup()
+    elif act == "stop":
+        r = bridge.stop()
+    elif act == "config":
+        r = {"ok": True, "config": bridge.cfg,
+             "endpoint": f"{bridge._guest_host()}:{bridge.cfg['bridge_port']}",
+             "usage": "1) 客户机运行 HTTP Debugger 并启用 MCP"
+                      "  2) 宿主机 vmctl httpdbg start"
+                      "  3) MCP 客户端连 http://<guest_ip>:25133"}
+    else:
+        r = {"ok": False, "hint": f"未知操作：{act}"}
+    if a.json:
+        emit(r, True)
+    else:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    return 0 if r.get("ok") else 2
+
+
 def _add_common(sp):
     """让 --json / --config / -v 在子命令后面也能写。default=SUPPRESS 避免覆盖顶层值。"""
     sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出")
@@ -1056,6 +1091,24 @@ def build_parser():
     s.add_argument("--force", dest="force", action="store_true",
                    help="start 时先停掉旧桥接器再启动")
     _add_common(s); s.set_defaults(func=cmd_x64dbg)
+
+    s = sub.add_parser("httpdbg", help="客户机 HTTP Debugger MCP 桥接：setup/start/status/stop/config（stdio-exe-over-TCP）")
+    s.add_argument("action", choices=["setup", "start", "status", "stop", "config"],
+                   help="setup=绿色版共享盘一键准备并建桥；start=部署并启动桥接器；"
+                        "status=探测；stop=停止；config=查看配置")
+    s.add_argument("--bridge-port", dest="bridge_port", type=int, default=None,
+                   help="客户机桥接端口（默认 25133）")
+    s.add_argument("--bind-ip", dest="bind_ip", default=None)
+    s.add_argument("--python", dest="python", default=None,
+                   help="客户机 python.exe 路径（运行桥接脚本用）")
+    s.add_argument("--command", dest="command", default=None,
+                   help="客户机 MCP exe 路径（默认 HTTPDebuggerMcp.exe）")
+    s.add_argument("--cmd-arg", dest="cmd_arg", action="append", default=None,
+                   help="传给 exe 的参数，可重复（带空格的参数整体作为一个值传入）")
+    s.add_argument("--remote-dir", dest="remote_dir", default=None)
+    s.add_argument("--force", dest="force", action="store_true",
+                   help="start 时先停掉旧桥接器再启动")
+    _add_common(s); s.set_defaults(func=cmd_httpdbg)
 
     s = sub.add_parser("restx", help="REST 后端（需先启动 vmrest）：如 restx vm list")
     s.add_argument("group", choices=["vm", "power", "nic", "folder", "network", "portforward"])

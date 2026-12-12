@@ -16,10 +16,14 @@ spawn 客户机里的进程，因此需要本桥接器：
   * 子进程 stderr 重定向到日志文件，不混入 stdout（stdout 是 MCP 协议通道）。
   * 子进程环境变量可覆盖（如 X64DBG_PIPE_NAME 选 x64/x32 管道）。
 
-用法（客户机内）：
-    C:\Python312\python.exe mcp_stdio_bridge.py --listen-port 25132 \
-        --python C:\Python312\python.exe --module mcp_server.server \
-        --bind-ip 0.0.0.0
+两种 spawn 模式：
+  * module 模式（默认，供 x64dbg Python server）：
+        python mcp_stdio_bridge.py --listen-port 25132 \
+            --python C:\Python312\python.exe --module mcp_server.server --bind-ip 0.0.0.0
+  * command 模式（供独立 exe 型 MCP server，如 HTTPDebuggerMcp.exe）：
+        python mcp_stdio_bridge.py --listen-port 25133 \
+            --command "D:\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe" --bind-ip 0.0.0.0
+    command 模式下 --python/--module 被忽略；--cmd-arg 可重复传入带空格的参数。
 
 由宿主机 `vmctl mcpbridge start --bridge` 自动部署并后台拉起。
 """
@@ -75,7 +79,8 @@ def _pump(src, dst, tag: str, log, line_mode: bool = False):
 
 
 def serve(listen_port: int, bind_ip: str, python_exe: str, module: str,
-          extra_env: dict, log_file: str | None, max_clients: int = 32) -> None:
+          extra_env: dict, log_file: str | None, max_clients: int = 32,
+          command: str | None = None, command_args: list | None = None) -> None:
     def log(msg: str) -> None:
         line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
         try:
@@ -89,11 +94,20 @@ def serve(listen_port: int, bind_ip: str, python_exe: str, module: str,
             except Exception:
                 pass
 
+    # command 模式：spawn 任意可执行文件（如 HTTPDebuggerMcp.exe），直接透传 stdio。
+    # module 模式（默认）：spawn `python -u -m module`，供 x64dbg 等 Python 型 server 用。
+    if command:
+        child_argv = [command] + list(command_args or [])
+        desc = " ".join(child_argv)
+    else:
+        child_argv = [python_exe, "-u", "-m", module]
+        desc = f"{python_exe} -m {module}"
+
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((bind_ip, listen_port))
     srv.listen(max_clients)
-    log(f"LISTENING {bind_ip}:{listen_port} -> spawn {python_exe} -m {module}")
+    log(f"LISTENING {bind_ip}:{listen_port} -> spawn {desc}")
 
     def handle(client: socket.socket) -> None:
         proc = None
@@ -103,7 +117,7 @@ def serve(listen_port: int, bind_ip: str, python_exe: str, module: str,
             # PYTHONUNBUFFERED 确保子进程 stdout 立即刷出，避免 JSON-RPC 延迟。
             env["PYTHONUNBUFFERED"] = "1"
             proc = subprocess.Popen(
-                [python_exe, "-u", "-m", module],
+                child_argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=open(log_file, "a", encoding="utf-8") if log_file else subprocess.DEVNULL,
@@ -146,6 +160,11 @@ def main() -> int:
     ap.add_argument("--python", default=sys.executable,
                     help="python.exe used to spawn the MCP server")
     ap.add_argument("--module", default=DEFAULT_MODULE)
+    ap.add_argument("--command", default="",
+                    help="spawn an arbitrary executable over stdio (e.g. HTTPDebuggerMcp.exe); "
+                         "when set, --python/--module are ignored")
+    ap.add_argument("--cmd-arg", action="append", default=[],
+                    help="argument passed to --command, repeatable; use for args with spaces")
     ap.add_argument("--log-file", default="")
     ap.add_argument("--env", action="append", default=[],
                     help="extra env var KEY=VALUE, repeatable")
@@ -162,7 +181,8 @@ def main() -> int:
             extra_env[k] = v
 
     serve(args.listen_port, args.bind_ip, args.python, args.module,
-          extra_env, args.log_file or None)
+          extra_env, args.log_file or None,
+          command=args.command or None, command_args=args.cmd_arg)
     return 0
 
 
