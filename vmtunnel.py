@@ -989,10 +989,44 @@ class HttpDebuggerBridge:
             "if ($u) { Write-Output 'UI=RUNNING' } else { Write-Output 'UI=STOPPED' }\n"
         )
 
-    def _launch_guest_ui(self, timeout: float = 30) -> dict:
-        """用 VMware 交互会话从共享盘拉起绿色版 UI（不复制文件）。"""
+    def _interactive_ui_path(self) -> str:
+        """把 UNC 的 UI 路径换算成客户机交互会话可见的 Z: 映射盘路径。
+
+        绿色版装在共享 D 盘：UNC 下是 `\\\\vmware-host\\Shared Folders\\D\\...`，
+        交互会话里同一目录映射为 `Z:\\D\\...`。vmrun -interactive 拉起的是 Session 1
+        的 GUI，用 Z: 路径最稳（用户日常也是这么手动启动的）；UNC 虽在交互会话
+        通常也可用，但绿色版从 UNC 启动 GUI 曾导致客户机不稳定。服务/桥接脚本
+        跑在 Session 0 看不到 Z:，仍必须用 UNC——本方法只服务于 UI 交互启动。
+
+        换算依据 share.guest_root 与 share.guest_root_unc 的前缀对应关系；若配置
+        缺失或 command 不是 UNC，则原样返回 UNC 路径（退化为旧行为）。
+        """
         command = self.cfg["command"]
         ui_exe = ntpath.join(ntpath.dirname(command), "HTTPDebuggerUI.exe")
+        # 非 UNC（已经是盘符路径）：交互会话直接用，无需换算。
+        # ntpath.join 在混合路径上可能留下 '/'，统一成反斜杠避免路径风格不一。
+        if not command.startswith("\\\\"):
+            return ui_exe.replace("/", "\\")
+        # VMware 把主机共享文件夹统一挂到客户机 Z:\ 下，这是 VMware 自身的映射，
+        # 不依赖本工具的 share 配置——所以默认就用 Z:，无需任何额外配置。
+        # 只有用户显式配置了 share.guest_root 的盘符（如 Z:）才覆盖，便于非默认盘符环境。
+        share = (self.vm.cfg or {}).get("share") or {}
+        drv = share.get("guest_root") if isinstance(share, dict) else None
+        drv_letter = ntpath.splitdrive(drv)[0] if isinstance(drv, str) else ""
+        if not drv_letter:
+            drv_letter = "Z:"
+        # \\vmware-host\Shared Folders\D\...  ->  Z:\D\...
+        # 兼容两种写法：\\vmware-host\... 与 \\.host\...
+        for unc_prefix in ("\\\\vmware-host\\Shared Folders\\",
+                           "\\\\.host\\Shared Folders\\"):
+            if ui_exe.lower().startswith(unc_prefix.lower()):
+                return drv_letter + "\\" + ui_exe[len(unc_prefix):]
+        # 其他 UNC（非 VMware 共享）保持原样，退化为旧行为。
+        return ui_exe
+
+    def _launch_guest_ui(self, timeout: float = 30) -> dict:
+        """用 VMware 交互会话从共享盘拉起绿色版 UI（不复制文件）。"""
+        ui_exe = self._interactive_ui_path()
         g = self.vm.cfg.get("guest") or {}
         if not isinstance(g, dict) or not g.get("user") or not g.get("password"):
             return {"ok": False, "hint": "未配置 guest 凭据，无法交互启动 UI；"

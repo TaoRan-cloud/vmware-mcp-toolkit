@@ -437,6 +437,44 @@ class TestHttpDebuggerBridge(unittest.TestCase):
         b = HttpDebuggerBridge(self.vm)
         self.assertIn("PathName.Trim", b._guest_preflight_script())
 
+    def test_interactive_ui_path_uses_z_drive(self):
+        """交互启动 UI 必须用客户机 Z: 映射盘，不依赖 share 配置（VMware 自带映射）。
+
+        绿色版从 UNC 启动 GUI 曾导致客户机不稳定，用户日常手动启动也用 Z:\\D\\...。
+        服务/桥接脚本仍在 Session 0 用 UNC，只有这里的 UI 路径换算成 Z:。
+        """
+        unc_cmd = r"\\vmware-host\Shared Folders\D\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe"
+        expect = r"Z:\D\Program Files\HTTP Debugger\HTTPDebuggerUI.exe"
+        # 无任何 share 配置也必须能推导——这是用户"没特别配置就能用"的场景。
+        vm = VM(_cfg(self.root))
+        vm.cfg.pop("share", None)
+        b = HttpDebuggerBridge(vm, {"command": unc_cmd})
+        self.assertEqual(b._interactive_ui_path(), expect)
+        # 显式 guest_root 自定义盘符时覆盖默认值。
+        vm2 = VM(_cfg(self.root))
+        vm2.cfg["share"]["guest_root"] = r"Y:\D\v"
+        b2 = HttpDebuggerBridge(vm2, {"command": unc_cmd})
+        self.assertEqual(b2._interactive_ui_path(),
+                         r"Y:\D\Program Files\HTTP Debugger\HTTPDebuggerUI.exe")
+        # command 已是盘符路径：原样返回，保持反斜杠风格。
+        b3 = HttpDebuggerBridge(vm, {"command": r"Z:/D/Program Files/HTTP Debugger/HTTPDebuggerMcp.exe"})
+        self.assertEqual(b3._interactive_ui_path(), expect)
+
+    def test_launch_ui_uses_interactive_path(self):
+        """_launch_guest_ui 下发给 vmrun 的必须是换算后的 Z: 路径。"""
+        b = HttpDebuggerBridge(self.vm)
+        self.vm.cfg["guest"] = {"user": "u", "password": "p"}
+        self.vm._redact = lambda s: s
+        expect = r"Z:\D\Program Files\HTTP Debugger\HTTPDebuggerUI.exe"
+        b.cfg["command"] = r"\\vmware-host\Shared Folders\D\Program Files\HTTP Debugger\HTTPDebuggerMcp.exe"
+        ok = SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch("vmcore.find_vmrun", return_value=Path(__file__)), \
+                mock.patch.object(vmtunnel.subprocess, "run", return_value=ok) as run:
+            r = b._launch_guest_ui(timeout=5)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["ui"], expect)
+        self.assertEqual(run.call_args[0][0][-1], expect, "vmrun 最后一个参数应是 Z: 路径")
+
     def test_launch_ui_retries_until_console_session_ready(self):
         """刚开机控制台未登录时 -interactive 会失败，应重试而不是直接放弃。"""
         b = HttpDebuggerBridge(self.vm)

@@ -2199,6 +2199,11 @@ vmx 存在且虚拟机为 `stopped` 时立即返回 `power=stopped` 与明确提
 - `guest/agent.ps1` 单实例锁读取的 PID 先做纯 ASCII 数字与范围校验，再用 `[long]` 转换后
   拼进 WQL 过滤条件；共享盘上的锁文件被写坏/截断时视为损坏并忽略，不会注入进程过滤或
   误判成旧实例导致新代理永远起不来。
+- **UI 交互启动改用客户机 Z: 映射盘路径**：`setup` 拉起 `HTTPDebuggerUI.exe` 时，把 UNC
+  (`\\vmware-host\Shared Folders\D\...`) 换算成 `Z:\D\...`（VMware 自带映射，无需任何
+  配置；也可用 `share.guest_root` 的盘符覆盖）。绿色版从 UNC 启动 GUI 曾导致客户机不稳定，
+  而用户日常手动启动一直用 Z:，改为一致。**注意服务 `HTTPDebuggerPro` 和桥接脚本仍用 UNC**
+  ——它们跑在 Session 0 看不到 Z: 映射，只有 Session 1 的 GUI 用 Z:。
 
 MCP 工具入口（`vm_net` 的 action）：`httpdbg_bridge_status` / `httpdbg_bridge_start`
 / `httpdbg_bridge_stop` / `httpdbg_bridge_setup`，可选参数 `bridge_port`、`command`。
