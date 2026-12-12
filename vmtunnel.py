@@ -759,10 +759,21 @@ class HttpDebuggerBridge:
             s.close()
         if isinstance(resp, dict) and "result" in resp:
             return {"ok": True, "error": ""}
-        err = resp.get("error") or {} if isinstance(resp, dict) else {}
-        data = err.get("data") or {} if isinstance(err, dict) else {}
+        err_raw = resp.get("error") if isinstance(resp, dict) else None
+        err = err_raw if isinstance(err_raw, dict) else {}
+        data = err.get("data")
         category = data.get("category") if isinstance(data, dict) else None
-        return {"ok": False, "error": str(category or err.get("message") or "mcp_error")}
+        message = err.get("message")
+        # 有些实现把类别直接放在 data 字符串里（而非 data.category）。
+        # 分类标识优先于自由文本 message，便于 _mcp_hint 映射到可执行提示。
+        if category is None and isinstance(data, str) and data:
+            category = data
+        # error 字段可能是字符串/列表/数字等非标准形态；保留其文本供分类与提示，
+        # 保证本探测函数对任意 JSON-RPC 畸形响应都返回 dict，绝不向外抛栈。
+        if category is None and not message and err_raw:
+            message = str(err_raw)
+        return {"ok": False,
+                "error": str(category or message or "mcp_error")}
 
     def install(self, timeout: float = 60) -> dict:
         """把桥接脚本从项目 guest/ 发布到共享盘。"""

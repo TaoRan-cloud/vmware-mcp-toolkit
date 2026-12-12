@@ -40,6 +40,9 @@ import time
 
 DEFAULT_LISTEN_PORT = 25132
 DEFAULT_MODULE = "mcp_server.server"
+# 连接关闭后的收束超时：避免卡死的子进程让 handle 线程永久挂起。
+_CLIENT_JOIN_TIMEOUT = 30.0
+_EXIT_GRACE_TIMEOUT = 5.0
 
 
 def _pump(src, dst, tag: str, log, line_mode: bool = False):
@@ -111,24 +114,46 @@ def serve(listen_port: int, bind_ip: str, python_exe: str, module: str,
 
     def handle(client: socket.socket) -> None:
         proc = None
+        stderr_f = None
         try:
             env = os.environ.copy()
             env.update(extra_env)
             # PYTHONUNBUFFERED 确保子进程 stdout 立即刷出，避免 JSON-RPC 延迟。
             env["PYTHONUNBUFFERED"] = "1"
+            # stderr 文件对象必须显式持有并在 finally 关闭：每次 TCP 连接都会新建，
+            # 若只依赖 GC，长跑+多连接会持续累积 fd，最终耗尽句柄。
+            if log_file:
+                stderr_f = open(log_file, "a", encoding="utf-8")
             proc = subprocess.Popen(
                 child_argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=open(log_file, "a", encoding="utf-8") if log_file else subprocess.DEVNULL,
+                stderr=stderr_f if stderr_f else subprocess.DEVNULL,
                 env=env,
             )
             t1 = threading.Thread(target=_pump, args=(client, proc.stdin, "c->s", log), daemon=True)
             t2 = threading.Thread(target=_pump, args=(proc.stdout, client, "s->c", log, True), daemon=True)
             t1.start()
             t2.start()
-            t1.join()
-            t2.join()
+            # 客户端断开后 t1 先结束；正常路径子进程读到 stdin EOF 会自行退出，
+            # t2 随之结束。但如果子进程卡死不响应 EOF，t2.join() 会永久阻塞，
+            # 使 finally 里的 terminate 永不执行。用有限超时兜底：超时后终止子进程，
+            # stdout 随进程退出而 EOF，t2 自然收束。
+            t1.join(timeout=_CLIENT_JOIN_TIMEOUT)
+            if proc and proc.poll() is None:
+                # c->s 已结束但进程仍在，给 s->c 一点时间收尾再终止。
+                t2.join(timeout=_EXIT_GRACE_TIMEOUT)
+            else:
+                t2.join(timeout=_CLIENT_JOIN_TIMEOUT)
+            if proc and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            t1.join(timeout=1)
+            t2.join(timeout=1)
         except Exception as e:  # noqa: BLE001
             log(f"handle error: {type(e).__name__}: {e}")
         finally:
@@ -138,6 +163,12 @@ def serve(listen_port: int, bind_ip: str, python_exe: str, module: str,
                     proc.wait(timeout=3)
                 except Exception:
                     proc.kill()
+            for f in (proc.stdin if proc else None, proc.stdout if proc else None, stderr_f):
+                try:
+                    if f is not None and f is not subprocess.DEVNULL:
+                        f.close()
+                except Exception:
+                    pass
             try:
                 client.close()
             except Exception:

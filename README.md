@@ -2185,6 +2185,15 @@ vmx 存在且虚拟机为 `stopped` 时立即返回 `power=stopped` 与明确提
 不再空等代理/VNC 超时后给出误导性错误。刚开机时若控制台会话尚未完成登录，
 `setup` 会自动等待并重试交互启动 UI；UI 起好后命名管道晚就绪也会轮询等待（最多 15 秒）。
 
+**桥接器稳定性（本轮修复）**：
+- `status/start` 的 MCP 健康探测对畸形 JSON-RPC 响应做了容错：`error` 为字符串/数组、
+  `data` 为字符串或列表、响应为标量/数组时，统一降级为分类错误文本（分类标识优先于
+  自由文本 `message`，便于给出可执行提示），不再抛 `AttributeError`。这样"端口通但
+  MCP 返回非标准错误"时依然能拿到 `mcp_error` 和修复建议。
+- `guest/mcp_stdio_bridge.py` 的 stderr 日志文件句柄改为显式持有并在连接结束时关闭，
+  避免长跑+多客户端反复连接时累积 fd；连接收束的 `join` 增加超时兜底，子进程卡死不响应
+  stdin EOF 时会被终止并回收，不再让 `handle` 线程永久挂起。多连接回归测试已覆盖。
+
 MCP 工具入口（`vm_net` 的 action）：`httpdbg_bridge_status` / `httpdbg_bridge_start`
 / `httpdbg_bridge_stop` / `httpdbg_bridge_setup`，可选参数 `bridge_port`、`command`。
 

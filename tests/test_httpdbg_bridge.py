@@ -116,6 +116,63 @@ class TestCommandModeProtocol(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 2)
 
+    def test_multiple_connections_with_log_file(self):
+        """带 stderr 日志时连续多连接均正常：fd 未泄漏/未误关，子进程能被回收。"""
+        td = tempfile.TemporaryDirectory()
+        root = Path(td.name)
+        fake = root / "fake_mcp_server.py"
+        fake.write_text(
+            "import sys\n"
+            "for line in sys.stdin:\n"
+            "    line = line.strip()\n"
+            "    if line:\n"
+            "        sys.stdout.write(line + '\\n')\n"
+            "        sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        log = root / "bridge.log"
+        port = _free_port()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(BRIDGE), "--listen-port", str(port),
+             "--bind-ip", "127.0.0.1", "--command", sys.executable,
+             "--cmd-arg", str(fake), "--log-file", str(log)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                try:
+                    probe = socket.create_connection(("127.0.0.1", port), timeout=1)
+                    probe.close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                self.fail("桥接器未在 5s 内监听")
+
+            # 连续 12 条独立连接，每条回显一个不同标记
+            for i in range(12):
+                s = socket.create_connection(("127.0.0.1", port), timeout=3)
+                s.settimeout(3)
+                s.sendall((f"ping-{i}\n").encode())
+                line = b""
+                while b"\n" not in line:
+                    chunk = s.recv(64)
+                    if not chunk:
+                        break
+                    line += chunk
+                s.close()
+                self.assertEqual(line.strip(), f"ping-{i}".encode(),
+                                 f"第 {i} 条连接回显异常: {line!r}")
+            self.assertTrue(log.exists(), "日志文件应被创建")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            td.cleanup()
+
 
 class TestHttpDebuggerBridge(unittest.TestCase):
     def setUp(self):
@@ -256,6 +313,46 @@ class TestHttpDebuggerBridge(unittest.TestCase):
                 r = b._probe_mcp(timeout=1)
             self.assertEqual(r["ok"], ok, r)
             self.assertEqual(r["error"], err, r)
+
+    def test_mcp_probe_malformed_responses_never_raise(self):
+        """畸形 JSON-RPC 响应必须安全降级为分类错误，不能抛 AttributeError。"""
+        b = HttpDebuggerBridge(self.vm)
+
+        class FakeMcpSock:
+            def __init__(self, line_bytes):
+                self.line = line_bytes
+                self.sent = b""
+
+            def settimeout(self, *a):
+                pass
+
+            def sendall(self, data):
+                self.sent += data
+
+            def recv(self, n):
+                if self.line:
+                    out, self.line = self.line, b""
+                    return out
+                return b""
+
+            def close(self):
+                pass
+
+        cases = [
+            (b'{"error":"plain string error"}\n', "plain string error"),
+            (b'{"error":["a","b"]}\n', "['a', 'b']"),
+            (b'{"error":{"message":"oops","data":"mcp_disabled"}}\n', "mcp_disabled"),
+            (b'[1,2,3]\n', "mcp_error"),
+            (b'"just a string"\n', "mcp_error"),
+            (b'42\n', "mcp_error"),
+            (b'{"error":{"message":"x","data":[' + b'1,2]}}\n', "x"),
+        ]
+        for raw, expect in cases:
+            with mock.patch.object(vmtunnel.socket, "create_connection",
+                                   return_value=FakeMcpSock(raw)):
+                r = b._probe_mcp(timeout=1)
+            self.assertFalse(r["ok"], (raw, r))
+            self.assertEqual(r["error"], expect, (raw, r))
 
     def test_mcp_hint_mapping(self):
         self.assertIn("HTTPDebuggerUI.exe",
