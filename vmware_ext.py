@@ -300,6 +300,11 @@ class VMCli:
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": f"vmcli 超时（{timeout}s）",
                     "command": f"{module} {command}"}
+        except OSError as e:
+            # 可执行文件损坏/被占用/权限不足时 subprocess 抛 OSError；
+            # 若漏掉，MCP 的 call_tool 会把 traceback 回给客户端。
+            return {"ok": False, "error": f"vmcli 启动失败：{type(e).__name__}: {e}",
+                    "command": f"{module} {command}"}
         out = ((p.stdout or "") + (p.stderr or "")).strip()
         rc = p.returncode
         if rc is None:
@@ -483,8 +488,20 @@ class VMwareRest:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = resp.read().decode("utf-8", "replace")
-                parsed = json.loads(payload) if payload.strip() else None
-                return {"ok": True, "status": resp.status, "data": parsed}
+                # 服务端返回 200 但正文不是 JSON（代理拦截页、旧版 vmrest 的纯文本）
+                # 不等于"REST 不可用"。旧实现让 JSONDecodeError 落进外层 except，
+                # 继而触发自动拉起并给出"服务未启动"的误导，明明请求已经成功。
+                parsed, non_json = None, False
+                if payload.strip():
+                    try:
+                        parsed = json.loads(payload)
+                    except json.JSONDecodeError:
+                        non_json = True
+                out = {"ok": True, "status": resp.status, "data": parsed}
+                if non_json:
+                    out["non_json"] = True
+                    out["raw"] = payload[:300]
+                return out
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")
             if e.code in (401, 403):
@@ -521,9 +538,18 @@ class VMwareRest:
                 try:
                     with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                         payload = resp.read().decode("utf-8", "replace")
-                        parsed = json.loads(payload) if payload.strip() else None
-                        return {"ok": True, "status": resp.status, "data": parsed,
-                                "autostarted": True}
+                        parsed, non_json = None, False
+                        if payload.strip():
+                            try:
+                                parsed = json.loads(payload)
+                            except json.JSONDecodeError:
+                                non_json = True
+                        out = {"ok": True, "status": resp.status, "data": parsed,
+                               "autostarted": True}
+                        if non_json:
+                            out["non_json"] = True
+                            out["raw"] = payload[:300]
+                        return out
                 except urllib.error.HTTPError as e2:
                     detail = e2.read().decode("utf-8", "replace")
                     if e2.code in (401, 403):

@@ -383,6 +383,9 @@ TOOLS = [
                              "description": "命令数组，如 ['hostname','whoami']"},
                 "timeout": {"type": "number", "description": "总超时秒数", "default": 120},
                 "parallel": {"type": "boolean", "description": "是否并行提交，默认顺序单脚本", "default": False},
+                "stop_on_error": {"type": "boolean",
+                                  "description": "顺序模式下首个命令失败即中止；不能与 parallel=true 同时使用",
+                                  "default": False},
             },
             "required": ["commands"],
         },
@@ -1016,7 +1019,8 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
 
         if name == "vm_batch":
             r = vm.batch(args["commands"], timeout=args.get("timeout"),
-                         parallel=args.get("parallel", False))
+                         parallel=args.get("parallel", False),
+                         stop_on_error=args.get("stop_on_error", False))
             body = json.dumps(r, ensure_ascii=False, indent=2)
             if len(body) > MAX_TEXT:
                 # 批量输出超长时逐条压到 1200 字符，尽量保住结构还能整段解析
@@ -1310,18 +1314,26 @@ def serve(vm: VM):
                    "error": {"code": -32700, "message": "JSON 解析失败"}}
         else:
             if isinstance(req, list):
-                # 逐条独立处理：一条畸形消息不能让整批请求一起失败（坑 16）
-                res = []
-                for q in req:
-                    try:
-                        one = handle(vm, q)
-                    except Exception as e:
-                        one = {"jsonrpc": "2.0", "id": None,
-                               "error": {"code": -32603,
-                                         "message": f"内部错误：{type(e).__name__}: {e}"}}
-                    if one is not None:
-                        res.append(one)
-                out = res or None
+                # 逐条独立处理：一条畸形消息不能让整批请求一起失败（坑 16）。
+                # JSON-RPC 2.0 §6：全为通知的批次【不得】返回任何响应；空数组本身
+                # 是非法请求，必须回 -32600。旧实现两者都 emit "null"，严格客户端
+                # 会把这行非响应内容当成协议违规并断开连接。
+                if not req:
+                    out = {"jsonrpc": "2.0", "id": None,
+                           "error": {"code": -32600, "message": "批量请求不能为空数组"}}
+                else:
+                    res = []
+                    for q in req:
+                        try:
+                            one = handle(vm, q)
+                        except Exception as e:
+                            one = {"jsonrpc": "2.0", "id": None,
+                                   "error": {"code": -32603,
+                                             "message": f"内部错误：{type(e).__name__}: {e}"}}
+                        if one is not None:
+                            res.append(one)
+                    # 没有可回复的消息时 out=None，emit() 会跳过，不写任何字节。
+                    out = res if res else None
             else:
                 # 单条请求同样要有兜底（v2.8.0）：之前只有 batch 分支包了 try，
                 # 单条 handle 若意外抛异常会直接终止 MCP 进程——两种路径必须对称。

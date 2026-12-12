@@ -1427,5 +1427,96 @@ class TestRoundNineteen(unittest.TestCase):
         self.assertNotIn("Traceback", text)
 
 
+class TestJSONRPCBatchNotifications(unittest.TestCase):
+    """JSON-RPC 2.0：全通知批次必须静默，空数组必须报错。"""
+
+    @staticmethod
+    def _serve(lines):
+        import io
+        src, dst = io.StringIO("\n".join(lines) + "\n"), io.StringIO()
+        old_in, old_out = sys.stdin, sys.stdout
+        try:
+            sys.stdin, sys.stdout = src, dst
+            vm_mcp.serve(object())  # ping 不需要 VM
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+        return dst.getvalue()
+
+    def test_notification_only_batch_writes_nothing(self):
+        batch = '[{"jsonrpc":"2.0","method":"ping"},{"jsonrpc":"2.0","method":"ping"}]'
+        out = self._serve([batch, '{"jsonrpc":"2.0","id":7,"method":"ping"}'])
+        self.assertEqual(out.count("\n"), 1, f"通知批次不应产生响应：{out!r}")
+        self.assertEqual(json.loads(out)["id"], 7)
+
+    def test_empty_batch_returns_invalid_request(self):
+        out = self._serve(["[]"])
+        msg = json.loads(out)
+        self.assertEqual(msg["error"]["code"], -32600)
+
+
+class TestRestNonJSONResponse(unittest.TestCase):
+    """服务已回 200 但正文非 JSON：不能误报服务不可用，也不能触发自动拉起。"""
+
+    def test_non_json_200_is_success(self):
+        import urllib.request
+        orig = urllib.request.urlopen
+        calls = []
+
+        class Resp:
+            status = 200
+            def read(self): return b"<html>proxy interception</html>"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def fake(req, timeout=None):
+            calls.append(req.full_url)
+            return Resp()
+
+        urllib.request.urlopen = fake
+        try:
+            out = vmware_ext.VMwareRest().request("GET", "/vms")
+        finally:
+            urllib.request.urlopen = orig
+        self.assertTrue(out["ok"], out.get("error"))
+        self.assertTrue(out["non_json"])
+        self.assertIn("proxy interception", out["raw"])
+        self.assertEqual(len(calls), 1, "请求已成功，不应自动拉起并重试")
+
+
+class TestVMCliLaunchError(unittest.TestCase):
+    """vmcli 启动失败要给出可读提示，不能把 OSError traceback 回给客户端。"""
+
+    def test_oserror_is_friendly(self):
+        from unittest import mock
+        cli = vmware_ext.VMCli(vmcli_path=__file__)
+        with mock.patch.object(vmware_ext.subprocess, "run",
+                               side_effect=PermissionError("access denied")):
+            out = cli.power_query()
+        self.assertFalse(out["ok"])
+        self.assertIn("vmcli 启动失败", out["error"])
+        self.assertIn("access denied", out["error"])
+
+
+class TestBatchStopOnErrorExposure(unittest.TestCase):
+    """CLI 早已支持 --stop-on-error，MCP 之前会当未知参数拒绝。"""
+
+    def test_mcp_passes_stop_on_error(self):
+        tool = next(t for t in vm_mcp.TOOLS if t["name"] == "vm_batch")
+        self.assertIn("stop_on_error", tool["inputSchema"]["properties"])
+
+        seen = {}
+
+        class FakeVM:
+            def batch(self, commands, **kw):
+                seen.update(kw)
+                return {"ok": True, "count": len(commands), "results": []}
+
+        r = vm_mcp.call_tool(FakeVM(), "vm_batch",
+                             {"commands": ["'a'"], "stop_on_error": True})
+        self.assertFalse(r.get("isError"))
+        self.assertTrue(seen["stop_on_error"])
+        self.assertFalse(seen["parallel"])
+
+
 if __name__ == "__main__":
     unittest.main()
