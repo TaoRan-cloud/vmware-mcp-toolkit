@@ -130,14 +130,24 @@ class Config(dict):
             return [Config._expand(x) for x in v]
         return v
 
+    @staticmethod
+    def _reject_json_constant(value):
+        """拒绝 JSON 标准之外的 NaN/Infinity/-Infinity。
+
+        Python 的 json.loads 默认接受这三个常量，但它们是非法 JSON；
+        配置文件里出现时会绕过后续数值校验（timeout=NaN 会让等待预算失效）。
+        """
+        raise ValueError(f"非法 JSON 常量：{value}")
+
     @classmethod
     def load(cls, path=None):
         p = Path(path) if path else DEFAULT_CONFIG
         if not p.is_file():
             raise FileNotFoundError(f"找不到配置文件：{p}")
         try:
-            raw = json.loads(p.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as e:
+            raw = json.loads(p.read_text(encoding="utf-8-sig"),
+                             parse_constant=cls._reject_json_constant)
+        except (OSError, UnicodeError, ValueError) as e:
             # 手改 config.json 写错语法是常见事；CLI/MCP 启动阶段不该刷 traceback。
             raise VMError(f"配置文件读取/解析失败：{p}（{type(e).__name__}: {e}）") from e
         if not isinstance(raw, dict):
@@ -481,6 +491,7 @@ class VM:
     def type_text(self, text: str, delay: float | None = None) -> None:
         """逐字符输入。delay 默认取配置，太快会被客户机丢字符。仅支持 ASCII。"""
         delay = self.cfg.get("type_delay", 0.012) if delay is None else delay
+        delay = self._nonneg(delay, "delay")
         for ch in text:
             self._press_char(ch)
             if delay:
@@ -646,6 +657,13 @@ class VM:
         self.ensure_layout()
         # name 可穿越目录（内部 batch / 直接调用可传），先校验成简单文件名
         job = self._safe_child_name(name, "job name") if name else self._new_job_name()
+        # 同名 job 若仍在 in/ 排队或 run/ 执行，重新投递会删掉它的旧结果并覆盖脚本：
+        # 正在运行的 r.ps1 之后仍会写回同名 .txt/.done，极易读到串任务的输出。
+        # 正常自动生成不会撞名；显式指定 name 时必须拒绝这种复用。
+        if ((self.in_dir / (job + ".ps1")).is_file()
+                or (self.run_dir / (job + ".ps1")).is_file()):
+            raise VMError(f"任务 {job} 仍在队列或执行中，不能复用同名 job；"
+                          f"请换一个名字，或等结果落盘后再投递")
         # 清掉可能存在的同名旧结果，避免读到上一次的输出
         for ext in (".txt", ".done"):
             p = self.out_dir / (job + ext)
@@ -709,12 +727,21 @@ class VM:
             raise VMError("http 配置错误：port 和 timeout 必须是数字")
         if not 1 <= port <= 65535:
             raise VMError(f"http 配置错误：port 必须在 1~65535，实际 {port}")
+        if not math.isfinite(timeout):
+            raise VMError(f"http 配置错误：timeout 必须是有限数值，实际 {timeout!r}")
         if timeout <= 0:
             raise VMError(f"http 配置错误：timeout 必须大于 0，实际 {timeout}")
+        path = h.get("path") or "/vmmcp/"
+        if not isinstance(path, str):
+            raise VMError(f"http 配置错误：path 必须是字符串，实际 {path!r}")
+        # 用户手改配置时容易漏掉前导斜杠；原样拼接会得到
+        # http://host:8080vmmcp/ 这种无效 URL，且探活失败信息很难定位。
+        if not path.startswith("/"):
+            path = "/" + path
         return {
             "host": h["host"],
             "port": port,
-            "path": h.get("path", "/vmmcp/"),
+            "path": path,
             "token": h.get("token", "vmmcp-secret"),
             "timeout": timeout,
         }
@@ -880,8 +907,13 @@ class VM:
         旧实现每层各等满，三层叠加最坏 4~5 分钟才报错，看起来像卡死。
         现在剩余预算不足就立即停止降级，并报告各通道尝试明细。
         """
+        # 显式传 NaN/Infinity 会让 deadline 变成 nan、-inf 等无法比较的值；
+        # 统一按非负有限数校验，避免"总预算"形同虚设或轮询卡住。
+        timeout = self._nonneg(timeout, "timeout") if timeout is not None else None
         timeout = timeout or self.cfg.get("default_timeout", 120)
+        timeout = self._nonneg(timeout, "timeout")
         retries = retries if retries is not None else self.cfg.get("launch_retries", 3)
+        retries = self._nonneg(retries, "retries", integer=True)
         if prefer_direct is None:
             prefer_direct = self.cfg.get("prefer_direct", True)
         # no_direct 直接禁用直连（与 CLI --no-direct / MCP no_direct 语义一致）
