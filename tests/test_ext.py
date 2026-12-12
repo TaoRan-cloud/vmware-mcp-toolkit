@@ -470,6 +470,17 @@ class TestHardening(unittest.TestCase):
         self.assertEqual(d.get("guest", {}).get("password", ""), "")
         self.assertEqual(d.get("http", {}).get("token", ""), "")
         self.assertIn("_ENV", d, "模板应说明可用环境变量")
+        # 三组 MCP 转发配置都已在代码中实现，模板必须同步给出（否则复制后无据可依）。
+        for key, required in (
+            ("mcp_tunnel", ("target_host", "target_port", "listen_port", "local_port")),
+            ("x64dbg_bridge", ("bridge_port", "python", "module", "remote_dir")),
+            ("httpdbg_bridge", ("bridge_port", "python", "command", "cmd_args", "remote_dir")),
+        ):
+            self.assertIn(key, d, f"config.example.json 缺少 {key} 配置段")
+            for k in required:
+                self.assertIn(k, d[key], f"{key} 缺少字段 {k}")
+        # 模板里 httpdbg 的 exe 路径留空（自动从 share 推导），不得写死本机路径。
+        self.assertEqual(d["httpdbg_bridge"].get("command", ""), "")
 
     def test_confirm_gate_case_insensitive_rest_delete(self):
         seen = {}
@@ -2582,6 +2593,13 @@ class TestRound43Hardening(unittest.TestCase):
         self.assertIn("if ($IntervalSeconds -lt 1)", text)
         self.assertIn("if ($IntervalSeconds -gt 3600)", text)
         self.assertIn("CommandLine -like '*agent.ps1*'", text)
+        # 锁文件 PID 必须先做纯数字校验再拼进 WQL，否则共享盘上的损坏内容会
+        # 造成注入/误判；确认为数字后才用 [long] 转换并约束到合法 PID 范围。
+        self.assertIn("^[0-9]+$", text)
+        self.assertIn("[long]$oldPid", text)
+        self.assertIn("4294967295", text)
+        # 校验必须发生在 WQL 拼接之前（顺序不能反）。
+        self.assertLess(text.index("^[0-9]+$"), text.index('Filter "ProcessId='))
 
 
 class TestRound100Hardening(unittest.TestCase):

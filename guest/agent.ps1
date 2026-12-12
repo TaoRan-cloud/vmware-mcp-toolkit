@@ -34,18 +34,24 @@ $RunPs1 = Join-Path $Root 'r.ps1'
 
 # 单实例保护
 if (Test-Path -LiteralPath $LockF) {
-    $oldPid = Get-Content -LiteralPath $LockF -Raw -ErrorAction SilentlyContinue
-    if ($oldPid) {
-        $oldPid = $oldPid.Trim()
-        if ($oldPid) {
-            # 只看 PID 会把Windows回收后的无关进程误认成本代理，导致新实例永远退出。
-            # 优先核对命令行；WMI 不可用时至少核对进程名是 PowerShell。
-            $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$oldPid" -ErrorAction SilentlyContinue
-            if ($oldProc) {
-                if ($oldProc.CommandLine -like '*agent.ps1*') { exit }
-            } else {
-                $oldPs = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
-                if ($oldPs -and ($oldPs.ProcessName -in @('powershell', 'pwsh'))) { exit }
+    $oldPidRaw = Get-Content -LiteralPath $LockF -Raw -ErrorAction SilentlyContinue
+    if ($oldPidRaw) {
+        $oldPid = $oldPidRaw.Trim()
+        # 锁文件在共享盘上，可能被并发写坏/截断/塞入非数字文本。未校验就把内容
+        # 拼进 WQL 进程过滤条件会造成注入或把损坏内容当 PID；这里只接受纯 ASCII
+        # 数字且范围合法（PID 最大 2^32-1），转换后再拼过滤条件，否则视为锁损坏忽略。
+        if ($oldPid -match '^[0-9]+$' -and $oldPid.Length -le 10) {
+            $pidNum = [long]$oldPid
+            if ($pidNum -gt 0 -and $pidNum -le 4294967295) {
+                # 只看 PID 会把Windows回收后的无关进程误认成本代理，导致新实例永远退出。
+                # 优先核对命令行；WMI 不可用时至少核对进程名是 PowerShell。
+                $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$pidNum" -ErrorAction SilentlyContinue
+                if ($oldProc) {
+                    if ($oldProc.CommandLine -like '*agent.ps1*') { exit }
+                } else {
+                    $oldPs = Get-Process -Id $pidNum -ErrorAction SilentlyContinue
+                    if ($oldPs -and ($oldPs.ProcessName -in @('powershell', 'pwsh'))) { exit }
+                }
             }
         }
     }

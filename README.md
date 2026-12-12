@@ -2193,6 +2193,12 @@ vmx 存在且虚拟机为 `stopped` 时立即返回 `power=stopped` 与明确提
 - `guest/mcp_stdio_bridge.py` 的 stderr 日志文件句柄改为显式持有并在连接结束时关闭，
   避免长跑+多客户端反复连接时累积 fd；连接收束的 `join` 增加超时兜底，子进程卡死不响应
   stdin EOF 时会被终止并回收，不再让 `handle` 线程永久挂起。多连接回归测试已覆盖。
+- `config.example.json` 补齐三组已实现的转发配置段（`mcp_tunnel` / `x64dbg_bridge` /
+  `httpdbg_bridge`，含 UNC 路径语义说明），并有测试断言模板与代码同步；此前复制模板后
+  这些功能无配置示例可循。
+- `guest/agent.ps1` 单实例锁读取的 PID 先做纯 ASCII 数字与范围校验，再用 `[long]` 转换后
+  拼进 WQL 过滤条件；共享盘上的锁文件被写坏/截断时视为损坏并忽略，不会注入进程过滤或
+  误判成旧实例导致新代理永远起不来。
 
 MCP 工具入口（`vm_net` 的 action）：`httpdbg_bridge_status` / `httpdbg_bridge_start`
 / `httpdbg_bridge_stop` / `httpdbg_bridge_setup`，可选参数 `bridge_port`、`command`。

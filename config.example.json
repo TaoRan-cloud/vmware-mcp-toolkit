@@ -23,6 +23,36 @@
   "guest_ip": "",
   "host_ip": "",
 
+  "_mcp_tunnel说明": "通用转发：客户机 relay 把 guest loopback 上的 TCP 型 MCP（如 IDA Nexus）暴露给宿主机。guest_host 留空则取 guest_ip。也可用 vmctl mcpbridge --auto-port 自动发现端口。",
+  "mcp_tunnel": {
+    "target_host": "127.0.0.1",
+    "target_port": 2513,
+    "listen_port": 25131,
+    "local_port": 25131,
+    "local_host": "127.0.0.1",
+    "guest_host": "",
+    "bind_ip": "0.0.0.0"
+  },
+
+  "_x64dbg_bridge说明": "客户机 x64dbg-mcp（v2.3 stdio 型）→TCP 桥，宿主机直连 25132。python 为客户机上运行的 Python；module 为其 MCP server 模块。",
+  "x64dbg_bridge": {
+    "bridge_port": 25132,
+    "bind_ip": "0.0.0.0",
+    "python": "C:\\Python312\\python.exe",
+    "module": "mcp_server.server",
+    "remote_dir": "x64dbg-mcp"
+  },
+
+  "_httpdbg_bridge说明": "客户机 HTTP Debugger MCP（exe 型 stdio）→TCP 桥，宿主机直连 25133。command 必须是【客户机可见】的 exe 路径：绿色版在共享 D 盘时用 UNC 路径（\\\\vmware-host\\Shared Folders\\D\\...），不要填宿主机本地 D:。留空则自动从 share.guest_root_unc 推导。前置：客户机 HTTP Debugger 已运行且已启用 MCP；用 vmctl httpdbg setup 一键准备。",
+  "httpdbg_bridge": {
+    "bridge_port": 25133,
+    "bind_ip": "0.0.0.0",
+    "python": "C:\\Python312\\python.exe",
+    "command": "",
+    "cmd_args": [],
+    "remote_dir": "httpdbg-mcp"
+  },
+
   "_guest说明": "填入客户机管理员凭据后启用 vmrun 直连通道（最快最稳）。设为 null 则回退到共享盘+代理通道。也可设环境变量 VM_GUEST_USER / VM_GUEST_PASSWORD 覆盖。",
   "guest": {
     "user": "",
