@@ -305,6 +305,56 @@ class TestMCPProtocol(unittest.TestCase):
         self.assertIn('"preview": true', text)
         self.assertIn("confirm=true", text)
 
+    def test_nonstandard_json_constants_are_rejected(self):
+        # Python json.loads 默认接受 NaN；JSON-RPC/JSON 标准不接受。
+        # 非标准常量会让 timeout=NaN 等参数绕过预算校验，必须在解析层挡住。
+        self.p.stdin.write(
+            '{"jsonrpc":"2.0","id":9,"method":"ping","params":{"x":NaN}}\n')
+        self.p.stdin.flush()
+        r = json.loads(self.p.stdout.readline())
+        self.assertEqual(r["error"]["code"], -32700)
+
+    def test_non_object_params_are_rejected(self):
+        # 旧实现把 params=[] / "x" 静默改成 {}，AI 以为参数生效，实际全走默认值。
+        r = self._call("tools/list", ["unexpected"], 10)
+        self.assertEqual(r["error"]["code"], -32602)
+        self.assertIn("params 必须是对象", r["error"]["message"])
+
+
+class TestFiniteNumbers(unittest.TestCase):
+    def test_mcp_call_tool_rejects_nonfinite_numbers(self):
+        cases = (
+            ("vm_run", {"script": "1", "timeout": float("nan")}),
+            ("vm_type", {"text": "a", "delay": float("inf")}),
+            ("vm_clean", {"hours": float("nan")}),
+        )
+        for name, args in cases:
+            with self.subTest(name=name):
+                r = vm_mcp.call_tool(object(), name, args)
+                self.assertTrue(r.get("isError"))
+                self.assertIn("有限数值", r["content"][0]["text"])
+
+    def test_config_rejects_nonfinite_json(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "bad.json"
+            p.write_text('{"default_timeout": NaN}', encoding="utf-8")
+            with self.assertRaises(VMError):
+                Config.load(p)
+
+    def test_vm_run_rejects_nonfinite_timeout_from_core(self):
+        vm = VM.__new__(VM)
+        with self.assertRaises(VMError):
+            vm.run("1", timeout=float("nan"))
+
+    def test_http_path_gets_leading_slash(self):
+        cfg = {"http": {"host": "127.0.0.1", "port": 8080, "path": "vmmcp/"}}
+        h = VM.http_config(cfg)
+        self.assertEqual(h["path"], "/vmmcp/")
+        cfg["http"]["path"] = 123
+        with self.assertRaises(VMError):
+            VM.http_config(cfg)
+
 
 class TestCLI(unittest.TestCase):
     def test_help_lists_new_commands(self):
@@ -317,6 +367,13 @@ class TestCLI(unittest.TestCase):
         out = subprocess.run([sys.executable, str(ROOT / "vmctl.py"), "--version"],
                              capture_output=True, text=True, cwd=str(ROOT)).stdout
         self.assertIn("3.0.0", out)
+
+    def test_cli_rejects_nan_timeout(self):
+        r = subprocess.run([sys.executable, str(ROOT / "vmctl.py"), "run", "--cmd", "whoami",
+                            "--timeout", "nan"],
+                           capture_output=True, text=True, cwd=str(ROOT))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("有限数值", r.stderr)
 
 
 class TestOptimizations(unittest.TestCase):
@@ -526,6 +583,18 @@ class TestPathSafety(unittest.TestCase):
                     self.vm.submit("'x'", name=bad)
         self.assertFalse((self.root / "pwn.ps1").is_file())
         self.assertEqual(self.vm.submit("'x'", name="jgood"), "jgood")
+
+    def test_submit_refuses_reusing_active_job(self):
+        (self.root / "in" / "jactive.ps1").write_text("'old'", encoding="utf-8")
+        (self.root / "out" / "jactive.txt").write_text("old output", encoding="utf-8")
+        (self.root / "out" / "jactive.done").write_text("0", encoding="utf-8")
+        with self.assertRaises(VMError):
+            self.vm.submit("'new'", name="jactive")
+        # 不能删旧结果，也不能覆盖仍在队列里的脚本
+        self.assertEqual((self.root / "in" / "jactive.ps1").read_text(encoding="utf-8"), "'old'")
+        self.assertEqual((self.root / "out" / "jactive.txt").read_text(encoding="utf-8"),
+                         "old output")
+        self.assertTrue((self.root / "out" / "jactive.done").is_file())
 
     def test_submit_publishes_atomically(self):
         script = "'原子发布完成'"
