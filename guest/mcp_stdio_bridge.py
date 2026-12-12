@@ -1,0 +1,170 @@
+# -*- coding: utf-8 -*-
+r"""
+mcp_stdio_bridge.py — 在客户机内把「stdio 型 MCP server」暴露成 TCP 服务。
+
+背景：x64dbg-mcp 是 stdio 协议（客户端 spawn 进程，通过 stdin/stdout 交换
+换行分隔的 JSON-RPC），不像 IDA Nexus 那样自带 HTTP 监听。宿主机无法直接
+spawn 客户机里的进程，因此需要本桥接器：
+
+   宿主机 MCP 客户端 ──TCP──> [本桥接器] ──spawn+stdio──> python -m mcp_server.server
+                                                          └─命名管道─> x64dbg 插件
+
+实现要点（零第三方依赖，仅标准库）：
+  * 监听 bind_ip:listen_port（默认 0.0.0.0:25132）。
+  * 每个 TCP 连接 spawn 一个独立子进程，避免多客户端互相串流。
+  * 双向线程透传字节流：socket.recv -> 子进程 stdin；子进程 stdout -> socket.send。
+  * 子进程 stderr 重定向到日志文件，不混入 stdout（stdout 是 MCP 协议通道）。
+  * 子进程环境变量可覆盖（如 X64DBG_PIPE_NAME 选 x64/x32 管道）。
+
+用法（客户机内）：
+    C:\Python312\python.exe mcp_stdio_bridge.py --listen-port 25132 \
+        --python C:\Python312\python.exe --module mcp_server.server \
+        --bind-ip 0.0.0.0
+
+由宿主机 `vmctl mcpbridge start --bridge` 自动部署并后台拉起。
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+DEFAULT_LISTEN_PORT = 25132
+DEFAULT_MODULE = "mcp_server.server"
+
+
+def _pump(src, dst, tag: str, log, line_mode: bool = False):
+    """把 src 读到的字节原样写入 dst，直到 EOF 或错误。
+
+    line_mode=True 时用 readline() 读子进程 stdout：BufferedReader.read(n)
+    在管道上会阻塞到读满 n 字节，而 MCP 响应远小于 n，会永久卡住。MCP over
+    stdio 是换行分隔的 JSON-RPC，readline() 能读到一条完整消息立即转发。
+    """
+    try:
+        while True:
+            if hasattr(src, "recv"):
+                data = src.recv(65536)          # socket 侧：收多少转多少
+            elif line_mode:
+                line = src.readline()           # 子进程 stdout：按行读
+                data = line
+            else:
+                data = src.read(1)              # 子进程 stdin 侧不用本分支
+            if not data:
+                break
+            if hasattr(dst, "sendall"):
+                dst.sendall(data)
+            else:
+                dst.write(data)
+                dst.flush()
+    except Exception as e:  # noqa: BLE001 - 桥接器需要吞掉所有异常避免线程崩
+        log(f"[{tag}] pump error: {type(e).__name__}: {e}")
+    finally:
+        # 半关闭写端，让对端看到 EOF
+        try:
+            if hasattr(dst, "shutdown"):
+                dst.shutdown(socket.SHUT_WR)
+            elif hasattr(dst, "close"):
+                dst.close()
+        except Exception:
+            pass
+
+
+def serve(listen_port: int, bind_ip: str, python_exe: str, module: str,
+          extra_env: dict, log_file: str | None, max_clients: int = 32) -> None:
+    def log(msg: str) -> None:
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+        if log_file:
+            try:
+                with open(log_file, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((bind_ip, listen_port))
+    srv.listen(max_clients)
+    log(f"LISTENING {bind_ip}:{listen_port} -> spawn {python_exe} -m {module}")
+
+    def handle(client: socket.socket) -> None:
+        proc = None
+        try:
+            env = os.environ.copy()
+            env.update(extra_env)
+            # PYTHONUNBUFFERED 确保子进程 stdout 立即刷出，避免 JSON-RPC 延迟。
+            env["PYTHONUNBUFFERED"] = "1"
+            proc = subprocess.Popen(
+                [python_exe, "-u", "-m", module],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=open(log_file, "a", encoding="utf-8") if log_file else subprocess.DEVNULL,
+                env=env,
+            )
+            t1 = threading.Thread(target=_pump, args=(client, proc.stdin, "c->s", log), daemon=True)
+            t2 = threading.Thread(target=_pump, args=(proc.stdout, client, "s->c", log, True), daemon=True)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        except Exception as e:  # noqa: BLE001
+            log(f"handle error: {type(e).__name__}: {e}")
+        finally:
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except Exception:
+                    proc.kill()
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    try:
+        while True:
+            client, _ = srv.accept()
+            threading.Thread(target=handle, args=(client,), daemon=True).start()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.close()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="stdio MCP -> TCP bridge (guest side)")
+    ap.add_argument("--listen-port", type=int, default=DEFAULT_LISTEN_PORT)
+    ap.add_argument("--bind-ip", default="0.0.0.0")
+    ap.add_argument("--python", default=sys.executable,
+                    help="python.exe used to spawn the MCP server")
+    ap.add_argument("--module", default=DEFAULT_MODULE)
+    ap.add_argument("--log-file", default="")
+    ap.add_argument("--env", action="append", default=[],
+                    help="extra env var KEY=VALUE, repeatable")
+    args = ap.parse_args()
+
+    if not 1 <= args.listen_port <= 65535:
+        print(f"invalid --listen-port: {args.listen_port}", file=sys.stderr)
+        return 2
+
+    extra_env = {}
+    for item in args.env:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            extra_env[k] = v
+
+    serve(args.listen_port, args.bind_ip, args.python, args.module,
+          extra_env, args.log_file or None)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

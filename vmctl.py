@@ -15,6 +15,7 @@ vmctl.py — 虚拟机操作命令行
 import argparse
 import json
 import math
+import re
 import sys
 import time
 from pathlib import Path
@@ -22,24 +23,49 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vmcore import VM, Config, VMError, VNCUnavailable
+from vmtunnel import (McpTunnel, TunnelError, normalize_tunnel_config,
+                      X64dbgBridge)
+
+# CLI 数值参数只接受 ASCII 十进制浮点格式。float() 本身会接受全角/阿拉伯数字
+# （float('１２３')==123.0），与 MCP 层的 ASCII-only 校验不一致——同一输入
+# CLI 放行、MCP 拒绝。这里先用白名单挡住非 ASCII 写法。
+_ASCII_FLOAT_RE = re.compile(
+    r"\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\s*"
+)
 
 
 def finite_float(value: str) -> float:
-    """argparse 类型：拒绝 NaN/Infinity，它们会让超时与延时参数行为失控。"""
+    """argparse 类型：拒绝 NaN/Infinity 与非 ASCII 数字写法。"""
+    if not isinstance(value, str):
+        raise argparse.ArgumentTypeError(f"必须是数字：{value!r}")
+    # 先识别 NaN/Infinity 这类字面量，给出专门的"有限数值"提示（历史测试与
+    # 用户文档都依赖这个措辞），再做 ASCII 数字白名单校验。
+    if value.strip().lower().lstrip("+-") in ("nan", "inf", "infinity"):
+        raise argparse.ArgumentTypeError(f"必须是有限数值，不能是 NaN/Infinity：{value!r}")
+    if not _ASCII_FLOAT_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"必须是数字：{value!r}")
     try:
         num = float(value)
-    except ValueError:
+    except (ValueError, OverflowError):
         raise argparse.ArgumentTypeError(f"必须是数字：{value!r}")
     if not math.isfinite(num):
         raise argparse.ArgumentTypeError(f"必须是有限数值，不能是 NaN/Infinity：{value!r}")
     return num
 
 
+def _console_safe(text: str) -> str:
+    """终端可能用 GBK 等编码，孤立 surrogate / 特殊字符会 UnicodeEncodeError。"""
+    if not isinstance(text, str):
+        return text
+    return text.encode("utf-8", "replace").decode("utf-8", "replace")
+
+
 def emit(obj, as_json: bool, plain: str | None = None):
     if as_json:
-        print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+        print(_console_safe(json.dumps(obj, ensure_ascii=False, indent=2, default=str)))
     else:
-        print(plain if plain is not None else json.dumps(obj, ensure_ascii=False, indent=2))
+        rendered = plain if plain is not None else json.dumps(obj, ensure_ascii=False, indent=2)
+        print(_console_safe(rendered))
 
 
 def cmd_status(vm: VM, a):
@@ -72,19 +98,35 @@ def cmd_shot(vm: VM, a):
     return 0
 
 
+# 脚本/命令的读入上限：与 vmcore.submit 的 8MB / batch 单条 1MB 对齐。
+# stdin 走管道时上游可能误接一个日志文件，无上限 read() 会把 CLI 内存吃光。
+_MAX_SCRIPT_BYTES = 8 * 1024 * 1024
+
+
 def _read_script(vm: VM, a) -> str:
     if a.cmd:
         return "$ErrorActionPreference = 'Continue'\n" + a.cmd + "\n"
     if a.script == "-":
-        return sys.stdin.read()
+        # 从 stdin 读脚本也要有上限：文件分支有 8MB 检查，管道分支此前无保护，
+        # 误把大文件重定向进来（`vmctl run - < huge.log`）会一次性吃光内存。
+        data = sys.stdin.buffer.read(_MAX_SCRIPT_BYTES + 1)
+        if len(data) > _MAX_SCRIPT_BYTES:
+            raise VMError(f"stdin 脚本过大（超过 {_MAX_SCRIPT_BYTES} 字节上限）")
+        return data.decode("utf-8-sig", errors="replace")
     p = Path(a.script)
     if not p.is_file():
         raise VMError(f"脚本不存在：{p}")
+    # 限制脚本文件大小：误指定一个大日志/二进制文件时，read_text 会
+    # 一次性吃光 CLI 内存。8MB 远超任何合理脚本。
+    if p.stat().st_size > _MAX_SCRIPT_BYTES:
+        raise VMError(f"脚本文件过大（{p.stat().st_size} 字节，上限 8MB）：{p}")
     return p.read_text(encoding="utf-8-sig")
 
 
 def cmd_run(vm: VM, a):
     script = _read_script(vm, a)
+    if not script.strip():
+        raise VMError("脚本内容为空，没有可执行命令")
     kw = dict(timeout=a.timeout, prefer_agent=not a.no_agent, retries=a.retries)
     # --no-direct / --direct-only 只在前缀选项存在时才透传，兼容旧的 exec lambda。
     if hasattr(a, "no_direct"):
@@ -358,13 +400,15 @@ def _split_ps_commands(text: str) -> list[str]:
     out: list[str] = []
     buf: list[str] = []
     quote = None
+    quote_at = -1
     escaped = False
-    for ch in text:
+    for i, ch in enumerate(text):
         if escaped:
             buf.append(ch)
             escaped = False
             continue
-        if ch == "`":
+        # PowerShell 单引号里反引号是普通字符，只有双引号/裸字符串才转义。
+        if ch == "`" and quote != "'":
             buf.append(ch)
             escaped = True
             continue
@@ -375,6 +419,7 @@ def _split_ps_commands(text: str) -> list[str]:
             continue
         if ch in ("'", '"'):
             quote = ch
+            quote_at = i
             buf.append(ch)
             continue
         if ch == ";":
@@ -384,6 +429,11 @@ def _split_ps_commands(text: str) -> list[str]:
             buf = []
             continue
         buf.append(ch)
+    if escaped:
+        raise ValueError(f"命令末尾有未完成的反引号转义（位置 {len(text)}）")
+    if quote:
+        raise ValueError(f"引号未闭合：{quote} 起始于位置 {quote_at}；"
+                         "客户机会把剩余命令当成字符串，语法错误更难定位")
     cmd = "".join(buf).strip()
     if cmd:
         out.append(cmd)
@@ -395,9 +445,22 @@ def cmd_batch(vm: VM, a):
         # 优先按行，其次按分号拆（避开引号内的分号）
         cmds = [ln.strip() for ln in a.commands.splitlines() if ln.strip()]
         if len(cmds) == 1 and ";" in cmds[0]:
-            cmds = _split_ps_commands(cmds[0])
+            try:
+                cmds = _split_ps_commands(cmds[0])
+            except ValueError as e:
+                print(f"批量命令切分失败：{e}", file=sys.stderr)
+                return 2
     else:
-        cmds = [ln for ln in sys.stdin.read().splitlines() if ln.strip()]
+        # stdin 批量命令也要限长：与 _read_script 同一上限，避免误接大文件。
+        data = sys.stdin.buffer.read(_MAX_SCRIPT_BYTES + 1)
+        if len(data) > _MAX_SCRIPT_BYTES:
+            print(f"批量命令输入过大（超过 {_MAX_SCRIPT_BYTES} 字节上限）", file=sys.stderr)
+            return 2
+        cmds = [ln.strip() for ln in data.decode("utf-8-sig", errors="replace").splitlines()
+                if ln.strip()]
+    if not cmds:
+        print("批量命令为空，没有可执行的命令", file=sys.stderr)
+        return 2
     r = vm.batch(cmds, timeout=a.timeout, stop_on_error=a.stop_on_error, parallel=a.parallel)
     if a.json:
         emit(r, True)
@@ -524,6 +587,8 @@ def cmd_vmuse(vm: VM, a):
         emit(r, True)
     else:
         print(r.get("message") or r.get("error"))
+        if r.get("hint"):
+            print(r["hint"])
         if r.get("available"):
             print("可选：" + ", ".join(r["available"]))
     return 0 if r.get("ok") else 2
@@ -542,7 +607,7 @@ def cmd_hw(vm: VM, a):
         return 0
     r = vm.hardware(a.group, a.action, label=a.label or "", value=a.value or "",
                     filepath=a.filepath or "", adapter=a.adapter or "scsi",
-                    key=a.key or "", **nums)
+                    key=a.key or "", confirm=a.confirm, **nums)
     return _ext_emit(r, a)
 
 
@@ -555,13 +620,14 @@ def cmd_lifecycle(vm: VM, a):
     if a.action == "clone":
         if not a.dest:
             print("clone 需要目标路径", file=sys.stderr); return 2
-        r = vm.vm_clone(a.dest, "linked" if a.linked else "full", a.snapshot or "", a.name or "")
+        r = vm.vm_clone(a.dest, "linked" if a.linked else "full", a.snapshot or "", a.name or "",
+                        confirm=a.confirm)
     elif a.action == "create":
         if not a.name or not a.dest:
             print("create 需要 --name 和目标目录（位置参数）", file=sys.stderr); return 2
-        r = vm.vm_create(a.name, a.dest, a.guest_type)
+        r = vm.vm_create(a.name, a.dest, a.guest_type, confirm=a.confirm)
     else:
-        r = vm.vm_upgrade()
+        r = vm.vm_upgrade(confirm=a.confirm)
     return _ext_emit(r, a)
 
 
@@ -570,7 +636,7 @@ def cmd_toolsx(vm: VM, a):
         emit({"ok": False, "preview": True,
               "message": f"[预览] Tools {a.action}。加 --confirm 执行。"}, a.json)
         return 0
-    return _ext_emit(vm.tools_action(a.action), a)
+    return _ext_emit(vm.tools_action(a.action, confirm=a.confirm), a)
 
 
 def cmd_tpl(vm: VM, a):
@@ -579,7 +645,7 @@ def cmd_tpl(vm: VM, a):
               "message": f"[预览] 模板 {a.action}。加 --confirm 执行。"}, a.json)
         return 0
     r = vm.template_action(a.action, template_path=a.template, name=a.name or "",
-                           dest_path=a.dest or "")
+                           dest_path=a.dest or "", confirm=a.confirm)
     return _ext_emit(r, a)
 
 
@@ -591,6 +657,7 @@ def cmd_restx(vm: VM, a):
               "message": f"[预览] REST {a.group}/{a.action}。加 --confirm 执行。"}, a.json)
         return 0
     r = vm.rest_action(a.group, a.action,
+                       confirm=a.confirm,
                        vm_id=a.vm_id or "", name=a.name or "", state=a.state or "",
                        nic_type=a.nic_type, index=a.index or 0, cpu=a.cpu or 0,
                        memory_mb=a.memory or 0, folder_id=a.folder_id or "",
@@ -598,6 +665,93 @@ def cmd_restx(vm: VM, a):
                        protocol=a.protocol, port=a.port or 0, guest_ip=a.guest_ip or "",
                        guest_port=a.guest_port or 0)
     return _ext_emit(r, a)
+
+
+def cmd_mcpbridge(vm: VM, a):
+    """把客户机内 127.0.0.1 的 MCP（如 IDA Nexus 动态端口）转发到宿主机本地端口。"""
+    overrides = {k: getattr(a, k) for k in (
+        "target_host", "target_port", "listen_port", "local_port",
+        "local_host", "guest_host", "bind_ip") if getattr(a, k, None) is not None}
+    act = str(a.action).strip().lower()
+    # --auto-port：自动发现客户机 IDA Nexus 的动态端口，作为 target_port
+    if getattr(a, "auto_port", False) and act in ("start", "status"):
+        probe = McpTunnel(vm, overrides or None)
+        found = probe.discover()
+        if found.get("ok") and found.get("target_port"):
+            overrides["target_port"] = found["target_port"]
+        elif act == "start":
+            r = {"ok": False, "hint": found.get("hint", "自动发现端口失败")}
+            if a.json:
+                emit(r, True)
+            else:
+                print("错误：" + r["hint"], file=sys.stderr)
+            return 2
+    tun = McpTunnel(vm, overrides or None)
+    if act == "config":
+        r = {"ok": True, "config": tun.cfg,
+             "usage": "1) mcpbridge discover（找 IDA Nexus 动态端口）"
+                      "  2) mcpbridge start [--target-port 端口]"
+                      "  3) mcpbridge serve（另开终端）"
+                      "  4) MCP 客户端指向 local 地址；Bearer token 原样透传"}
+    elif act == "discover":
+        r = tun.discover()
+    elif act == "status":
+        r = tun.status()
+    elif act == "start":
+        # auto-port 模式下强制重启 relay，确保转发目标端口是最新发现的
+        r = tun.start(force=getattr(a, "auto_port", False))
+    elif act == "stop":
+        r = tun.stop()
+    else:  # serve
+        st = tun.status()
+        if not st.get("guest_relay_reachable"):
+            print("错误：客户机 relay 未监听，请先执行 mcpbridge start", file=sys.stderr)
+            return 2
+        print(f"MCP 桥转发中：{tun.cfg['local_host']}:{tun.cfg['local_port']} "
+              f"-> {tun._guest_host()}:{tun.cfg['listen_port']} "
+              f"-> {tun.cfg['target_host']}:{tun.cfg['target_port']}", file=sys.stderr)
+        print("把 WorkBuddy/AI 客户端的 MCP URL 指向上面的本地地址（Ctrl+C 退出）。",
+              file=sys.stderr)
+        try:
+            tun.serve_forever()
+        except KeyboardInterrupt:
+            return 0
+        return 0
+    if a.json:
+        emit(r, True)
+    else:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    return 0 if r.get("ok") else 2
+
+
+def cmd_x64dbg(vm: VM, a):
+    """管理客户机内 x64dbg-mcp 的 stdio→TCP 桥接器（供宿主机 MCP 客户端连接）。"""
+    overrides = {}
+    for k in ("bridge_port", "bind_ip", "python", "module", "remote_dir"):
+        v = getattr(a, k, None)
+        if v is not None:
+            overrides[k] = v
+    bridge = X64dbgBridge(vm, overrides or None)
+    act = str(a.action).strip().lower()
+    if act == "status":
+        r = bridge.status()
+    elif act == "start":
+        r = bridge.start(force=getattr(a, "force", False))
+    elif act == "stop":
+        r = bridge.stop()
+    elif act == "config":
+        r = {"ok": True, "config": bridge.cfg,
+             "endpoint": f"{bridge._guest_host()}:{bridge.cfg['bridge_port']}",
+             "usage": "1) 客户机安装 x64dbg-mcp 插件 + Python 包（见 README）"
+                      "  2) 宿主机 vmctl x64dbg start"
+                      "  3) MCP 客户端连 http://<guest_ip>:25132"}
+    else:
+        r = {"ok": False, "hint": f"未知操作：{act}"}
+    if a.json:
+        emit(r, True)
+    else:
+        print(json.dumps(r, ensure_ascii=False, indent=2))
+    return 0 if r.get("ok") else 2
 
 
 def _add_common(sp):
@@ -875,6 +1029,34 @@ def build_parser():
     s.add_argument("--confirm", action="store_true")
     _add_common(s); s.set_defaults(func=cmd_tpl)
 
+    s = sub.add_parser("mcpbridge", help="把客户机内 127.0.0.1 的 MCP 转发到宿主机：discover/start/status/stop/serve")
+    s.add_argument("action", choices=["discover", "start", "status", "stop", "serve", "config"],
+                   help="discover=发现 IDA Nexus 动态端口；start=部署并启动客户机 relay；status=探测；stop=停止；serve=宿主机本地转发；config=查看配置")
+    s.add_argument("--target-host", dest="target_host", default=None)
+    s.add_argument("--target-port", dest="target_port", type=int, default=None)
+    s.add_argument("--listen-port", dest="listen_port", type=int, default=None)
+    s.add_argument("--local-port", dest="local_port", type=int, default=None)
+    s.add_argument("--local-host", dest="local_host", default=None)
+    s.add_argument("--guest-host", dest="guest_host", default=None)
+    s.add_argument("--bind-ip", dest="bind_ip", default=None)
+    s.add_argument("--auto-port", dest="auto_port", action="store_true",
+                   help="start/status 时自动发现客户机 IDA Nexus 动态端口（覆盖 target-port）")
+    _add_common(s); s.set_defaults(func=cmd_mcpbridge)
+
+    s = sub.add_parser("x64dbg", help="客户机 x64dbg-mcp 桥接：start/status/stop/config（stdio-over-TCP）")
+    s.add_argument("action", choices=["start", "status", "stop", "config"],
+                   help="start=部署并启动桥接器；status=探测；stop=停止；config=查看配置")
+    s.add_argument("--bridge-port", dest="bridge_port", type=int, default=None,
+                   help="客户机桥接端口（默认 25132）")
+    s.add_argument("--bind-ip", dest="bind_ip", default=None)
+    s.add_argument("--python", dest="python", default=None,
+                   help="客户机 python.exe 路径")
+    s.add_argument("--module", dest="module", default=None)
+    s.add_argument("--remote-dir", dest="remote_dir", default=None)
+    s.add_argument("--force", dest="force", action="store_true",
+                   help="start 时先停掉旧桥接器再启动")
+    _add_common(s); s.set_defaults(func=cmd_x64dbg)
+
     s = sub.add_parser("restx", help="REST 后端（需先启动 vmrest）：如 restx vm list")
     s.add_argument("group", choices=["vm", "power", "nic", "folder", "network", "portforward"])
     s.add_argument("action", help="list / get / create / delete / set / clone / update")
@@ -918,7 +1100,8 @@ def main(argv=None):
                     raise VMError(f"参数 {key} 不能为负数（收到 {val}）")
                 # 与 MCP 侧一致的上限：delay/timeout 过大会让进程长时间无响应
                 # （delay 走 time.sleep，timeout 走 wait 的 deadline）。
-                cap = {"timeout": 3600, "delay": 10}.get(key)
+                cap = {"timeout": 3600, "delay": 10,
+                       "retries": 100, "count": 100000}.get(key)
                 if cap is not None and val > cap:
                     raise VMError(f"参数 {key} 不能超过 {cap}（收到 {val}）")
                 if key in ("port", "host_port", "guest_port") and val > 65535:
@@ -938,6 +1121,14 @@ def main(argv=None):
         return 2
     except VMError as e:
         print(f"错误：{e}", file=sys.stderr)
+        return 2
+    except ValueError as e:
+        # REST 端口/协议等校验在共用库里抛 ValueError；CLI 不该刷 traceback。
+        print(f"参数错误：{e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        # 共享盘被占用、文件权限不足等属于可诊断的用户环境问题。
+        print(f"系统错误：{e}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130

@@ -1,4 +1,4 @@
-# relax_security.ps1 — 调试虚拟机一键取消防护（幂等，可回滚）
+﻿# relax_security.ps1 — 调试虚拟机一键取消防护（幂等，可回滚）
 # 关闭项：Windows 防火墙（3 profile）、Defender 实时/云保护/SmartScreen、UAC、IE ESC。
 # 每次执行会把原值备份到 C:\ProgramData\VMMCP\security_backup.json，供 restore 用。
 # 参数 -Restore 可按备份还原。
@@ -85,9 +85,21 @@ foreach ($sid in @('Administrators','Users')) {
     L "  IE ESC $sid -> OFF"
 }
 
-# 保存备份
-$backup | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $BackupFile -Encoding utf8
-L "备份已写入 $BackupFile"
+# 保存备份（原子发布：先写同目录 .tmp 再 Move-Item 覆盖，避免中途中断
+# 留下半截 JSON —— restore 模式 ConvertFrom-Json 会静默得到空对象，
+# 表现为"还原成功但什么都没还原"）
+$bkTmp = "$BackupFile.tmp"
+try {
+    $backup | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $bkTmp -Encoding utf8
+    Move-Item -LiteralPath $bkTmp -Destination $BackupFile -Force
+    L "备份已写入 $BackupFile"
+} catch {
+    Remove-Item -LiteralPath $bkTmp -Force -ErrorAction SilentlyContinue
+    # 注意：走到这里防护设置已经被改过了，不能再回滚到"未改动"状态。
+    # 明确告警并让用户可以从上面的详细日志/原值手工恢复，绝不能静默。
+    L "严重：备份写入失败，restore 将无法自动还原！$($_.Exception.Message)"
+    Write-Output "BACKUP_FAIL（请用日志中的原值手工恢复；restore 不可用）"
+}
 
 # 应用：停 Defender 服务（若存在）
 foreach ($svc in @('WinDefend','WdNisSvc','SecurityHealthService')) {

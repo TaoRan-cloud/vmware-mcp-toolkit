@@ -342,6 +342,26 @@ class TestFiniteNumbers(unittest.TestCase):
             with self.assertRaises(VMError):
                 Config.load(p)
 
+    def test_config_rejects_overflow_number_literal(self):
+        # 1e400 是合法 JSON 数字字面量，parse_constant 拦不住，json.loads 得到 inf。
+        # 必须在 Config.load 层拦掉，否则 inf 流到 apply_config_defaults 会崩。
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "big.json"
+            p.write_text('{"vmx": "x.vmx", "mcp_max_text": 1e400}', encoding="utf-8")
+            with self.assertRaises(VMError):
+                Config.load(p)
+
+    def test_apply_defaults_survives_direct_infinite_max_text(self):
+        # 直接构造 Config（绕过 load）时，apply_config_defaults 也不该刷 OverflowError。
+        orig = vm_mcp.MAX_TEXT
+        try:
+            cfg = Config({"mcp_max_text": float("inf")})
+            vm_mcp.apply_config_defaults(cfg)  # 不应抛异常
+            self.assertGreaterEqual(vm_mcp.MAX_TEXT, 200)
+        finally:
+            vm_mcp.MAX_TEXT = orig
+
     def test_vm_run_rejects_nonfinite_timeout_from_core(self):
         vm = VM.__new__(VM)
         with self.assertRaises(VMError):
@@ -434,7 +454,8 @@ class TestOptimizations(unittest.TestCase):
             "value": "bridged", "confirm": True})
         self.assertEqual(seen.get("label"), "ethernet0")
         self.assertEqual(seen.get("value"), "bridged")
-        self.assertNotIn("confirm", seen)  # 分派字段不下传
+        # confirm 现在必须下沉到 core，防止绕过 MCP/CLI 直接调 VM.hardware
+        self.assertIs(seen.get("confirm"), True)
 
 
 class TestHardening(unittest.TestCase):
@@ -852,8 +873,14 @@ class TestBatchStopOnError(unittest.TestCase):
 
     def test_generated_script_stops_after_failure(self):
         self.vm.batch(["cmd0", "cmd1", "cmd2"], stop_on_error=True)
-        self.assertIn("if (-not $?)", self.script)
+        # 不能只靠 $?：管道后它可能误判；必须同时取 LASTEXITCODE。
+        self.assertIn("$global:LASTEXITCODE = $null", self.script)
+        self.assertIn("$__vmstate = $?; $__vmcode = $global:LASTEXITCODE", self.script)
+        self.assertIn("[int]$__vmcode -ne 0", self.script)
         self.assertRegex(self.script, r"__VM_BATCH_STOP_[0-9a-f]+__")
+        # 重置必须发生在每条命令之前，否则会把命令的真实退出码抹掉。
+        self.assertLess(self.script.index("$global:LASTEXITCODE = $null"),
+                        self.script.index("cmd0"))
 
     def test_results_keep_failing_command(self):
         r = self.vm.batch(["cmd0", "cmd1", "cmd2"], stop_on_error=True)
@@ -933,6 +960,30 @@ class TestHttpChannelSafety(unittest.TestCase):
         src = (ROOT / "guest" / "http_install.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("$cfg.runner_path", src)
         self.assertIn("' -Token \"'", src)
+
+    def test_unc_path_single_quote_escaped_in_direct_commands(self):
+        # 可配置 UNC 路径含单引号时，拼进 & '...' 会被提前闭合。
+        # direct_trigger / http_install / _run_guest_file 三处都须走 _ps_literal。
+        vm = self.vm
+        unc = "\\\\vmware-host\\Shared Folders\\it's share"
+        vm.share = {"guest_root": "Z:\\D\\v", "guest_root_unc": unc}
+        vm.direct_available = lambda: True
+        captured = []
+
+        def capture(cmd, timeout=90):
+            captured.append(cmd)
+            return 0, "ok"
+
+        vm._vmrun_direct = capture
+        vm.direct_trigger()
+        vm._run_guest_file("relax_security.ps1")
+        vm.http_config = lambda cfg: {"host": "192.168.1.9", "port": 8080,
+                                      "path": "/vmmcp/", "token": "tok", "timeout": 20}
+        vm.http_install()
+        self.assertEqual(len(captured), 3)
+        for cmd in captured:
+            self.assertIn("it''s share", cmd, cmd)      # 转义后的形式
+            self.assertNotIn("it's share", cmd)          # 裸单引号不应残留
 
     def test_invalid_config_is_vmerror(self):
         for bad in ({"port": "abc"}, {"port": 70000}, {"timeout": 0}, {"timeout": "x"}):
@@ -1166,6 +1217,19 @@ class TestResultAndYamlEdge(unittest.TestCase):
         self.assertEqual(vmware_ext.parse_vmcli_yaml("n: -5"), {"n": -5})
         self.assertEqual(vmware_ext.parse_vmcli_yaml("v: 1.50"), {"v": 1.5})
 
+    def test_history_fullwidth_exit_code_not_coerced(self):
+        # isdigit() 对全角数字也返回 True；history() 不应把 '１２' 静默转成 12
+        with tempfile.TemporaryDirectory() as td:
+            vm, root = self._vm(td)
+            (root / "out" / "fullwidth.done").write_text("１２", encoding="utf-8")
+            (root / "out" / "arabic.done").write_text("٥", encoding="utf-8")
+            (root / "out" / "normal.done").write_text("-12", encoding="utf-8")
+            r = vm.history(limit=10)
+            by_job = {i["job"]: i["exit_code"] for i in r["items"]}
+            self.assertEqual(by_job["fullwidth"], "１２")
+            self.assertEqual(by_job["arabic"], "٥")
+            self.assertEqual(by_job["normal"], -12)
+
     def test_history_streams_large_log(self):
         # 大日志仍能正确摘要、不会因读取方式变化而丢行或 OOM
         with tempfile.TemporaryDirectory() as td:
@@ -1191,9 +1255,9 @@ class TestRestPathParams(unittest.TestCase):
     def test_folder_id_rejects_slash(self):
         vm = self._vm()
         with self.assertRaises(VMError):
-            vm.rest_action("folder", "delete", vm_id="vm-1", folder_id="a/b")
+            vm.rest_action("folder", "delete", vm_id="vm-1", folder_id="a/b", confirm=True)
         with self.assertRaises(VMError):
-            vm.rest_action("folder", "delete", vm_id="vm-1", folder_id="..")
+            vm.rest_action("folder", "delete", vm_id="vm-1", folder_id="..", confirm=True)
 
     def test_vmnet_rejects_slash(self):
         vm = self._vm()
@@ -1204,17 +1268,17 @@ class TestRestPathParams(unittest.TestCase):
         vm = self._vm()
         with self.assertRaises(VMError):
             vm.rest_action("portforward", "delete", vmnet="vmnet8",
-                           protocol="tcp/x", port=80)
+                           protocol="tcp/x", port=80, confirm=True)
         with self.assertRaises(VMError):
             vm.rest_action("portforward", "delete", vmnet="vmnet8",
-                           protocol="icmp", port=80)
+                           protocol="icmp", port=80, confirm=True)
 
     def test_protocol_case_normalized(self):
         vm = self._vm()
         seen = {}
         vm.rest = lambda: _FakeRest(seen)
         vm.rest_action("portforward", "delete", vmnet="vmnet8",
-                       protocol="TCP", port=80)
+                       protocol="TCP", port=80, confirm=True)
         self.assertEqual(seen["protocol"], "tcp")
 
 
@@ -1259,7 +1323,7 @@ class TestHardwarePositiveValues(unittest.TestCase):
             def chipset_query(self): calls.append(("query",)); return {"ok": True}
         from unittest import mock
         with mock.patch.object(VM, "vmcli", lambda self, vmx=None: FakeCli()):
-            r = vm.hardware("chipset", "cpu", count=2)
+            r = vm.hardware("chipset", "cpu", count=2, confirm=True)
             self.assertTrue(r["ok"])
             self.assertEqual(calls[-1], ("cpu", 2))
             vm.hardware("chipset", "query")  # query 无数值参数，不受影响
@@ -1654,6 +1718,28 @@ class TestCliBatchSplit(unittest.TestCase):
             vmctl._split_ps_commands("'a`;b'; c"),
             ["'a`;b'", "c"])
 
+    def test_unclosed_quote_and_escape_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "引号未闭合"):
+            vmctl._split_ps_commands("'a;b; c")
+        with self.assertRaisesRegex(ValueError, "反引号转义"):
+            vmctl._split_ps_commands("whoami; echo `")
+        # 单引号内反引号是普通字符，不应被当成未闭合转义
+        self.assertEqual(vmctl._split_ps_commands("'a`b'; c"), ["'a`b'", "c"])
+
+    def test_cmd_batch_reports_bad_quote_without_dispatch(self):
+        import argparse
+        from unittest import mock
+
+        class FakeVM:
+            def batch(self, commands, **kw):
+                raise AssertionError("切分失败不应投递任何命令")
+
+        a = argparse.Namespace(commands="'a;b; whoami", timeout=None,
+                               stop_on_error=False, parallel=False, json=True)
+        with mock.patch("builtins.print") as p:
+            self.assertEqual(vmctl.cmd_batch(FakeVM(), a), 2)
+        self.assertIn("引号未闭合", p.call_args.args[0])
+
     def test_cmd_batch_passes_split_commands(self):
         import argparse
         from unittest import mock
@@ -1712,7 +1798,7 @@ class TestNumericEdgeCases(unittest.TestCase):
         vm = VM.__new__(VM)
         vm.rest = lambda: object()
         with self.assertRaises(VMError):
-            vm.rest_action("nic", "delete", vm_id="vm-1", index="abc")
+            vm.rest_action("nic", "delete", vm_id="vm-1", index="abc", confirm=True)
 
     def test_hardware_disk_type_nonnegative(self):
         vm = VM.__new__(VM)
@@ -1731,16 +1817,21 @@ class TestNumericEdgeCases(unittest.TestCase):
 class TestConfirmStringParsing(unittest.TestCase):
     """直接调用 VM 类时 confirm='false' 不能被当成已确认。"""
 
+    def _bare_vm(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {}
+        return vm
+
     def test_false_values_stay_in_preview(self):
         for val in ("false", "False", "0", "no", "off", "", None, 0):
             with self.subTest(val=val):
-                gate = VM._require_confirm("删除测试文件", val)
+                gate = self._bare_vm()._require_confirm("删除测试文件", val)
                 self.assertTrue(gate and gate.get("preview"))
 
     def test_true_values_pass(self):
         for val in (True, "true", "TRUE", "1", "yes", 1):
             with self.subTest(val=val):
-                self.assertIsNone(VM._require_confirm("删除测试文件", val))
+                self.assertIsNone(self._bare_vm()._require_confirm("删除测试文件", val))
 
     def test_guest_delete_not_executed_on_false_string(self):
         from unittest import mock
@@ -1750,6 +1841,903 @@ class TestConfirmStringParsing(unittest.TestCase):
         r = vm.guest_file_delete("C:\\x.txt", confirm="false")
         self.assertTrue(r.get("preview"))
         vm._vmrun_raw.assert_not_called()
+
+
+class TestVmrestAutostartRecovery(unittest.TestCase):
+    def test_stale_running_state_triggers_restart(self):
+        """vmrest 崩溃后缓存不能一直说'已运行'，否则本会话再也不自愈。"""
+        from unittest import mock
+        with mock.patch.dict(vmware_ext._VMREST_AUTOSTART,
+                             {"state": 1, "pid": 999, "attempted": True}, clear=True), \
+             mock.patch("socket.create_connection", side_effect=OSError("closed")), \
+             mock.patch.object(vmware_ext, "vmrest_cfg_path", return_value=Path("vmrest.cfg")), \
+             mock.patch.object(vmware_ext, "_find_exe", return_value="vmrest.exe"), \
+             mock.patch("subprocess.Popen") as popen:
+            popen.return_value.pid = 4242
+            r = vmware_ext.maybe_start_vmrest(8697, timeout=0.01)
+            self.assertFalse(r["ok"])
+            popen.assert_called_once()
+            self.assertEqual(vmware_ext._VMREST_AUTOSTART["pid"], 4242)
+
+
+class TestGuestExitCodes(unittest.TestCase):
+    """客户机脚本必须用 $LASTEXITCODE 判退出码，且不能在常驻进程里直接跑 exit。
+
+    PowerShell 陷阱（已在本机 5.1 实测）：
+      - `& 脚本 | Out-File` 后的 $? 只反映 Out-File，会把 exit 3 / throw 压成 0/1；
+      - scriptblock 里的 `exit N` 会直接终止宿主进程，一次调用就打断常驻 HTTP 服务。
+    """
+
+    def test_runner_uses_lastexitcode_not_pipeline_q(self):
+        text = (ROOT / "guest" / "r.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("$LASTEXITCODE", text)
+        self.assertNotIn("if (-not $?)", text)
+
+    def test_http_server_isolates_user_script_in_child_process(self):
+        text = (ROOT / "guest" / "http_server.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("$LASTEXITCODE", text)
+        # 不能再有 scriptblock 直接执行 —— 用户脚本的 exit 会杀死常驻进程
+        self.assertNotIn("[scriptblock]::Create", text)
+        self.assertIn("powershell.exe", text)
+        self.assertNotIn("if (-not $?)", text)
+
+
+class TestHttpTestOutputClipped(unittest.TestCase):
+    def test_http_test_output_respects_max_text(self):
+        # vm_http test 允许任意 script，output 必须像其他执行工具一样受上限约束，
+        # 否则一次大输出就能绕过 mcp_max_text 把 MCP 响应撑爆。
+        orig = vm_mcp.MAX_TEXT
+        try:
+            vm_mcp.MAX_TEXT = 300
+            big = "X" * 5000
+
+            class FakeVM:
+                def http_exec(self, script):
+                    return 0, big
+
+            r = vm_mcp.call_tool(FakeVM(), "vm_http", {"action": "test", "script": "1"})
+            text = r["content"][0]["text"]
+            data = json.loads(text)
+            self.assertLess(len(data["output"]), len(big))
+            self.assertIn("中间省略", data["output"])
+        finally:
+            vm_mcp.MAX_TEXT = orig
+
+
+class TestVmUseMissingPath(unittest.TestCase):
+    def test_vmx_path_missing_gives_clear_error(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            missing = str(Path(td) / "MovedVM.vmx")  # 不存在
+            vm = VM.__new__(VM)
+            vm.cfg = {"vmx": ""}
+            vm._power_cache = None
+            vm.vm_list = lambda src: {"vms": []}
+            r = vm.vm_use(missing)
+            self.assertFalse(r["ok"])
+            self.assertIn("路径不存在", r["error"])
+            self.assertIn(missing, r["error"])
+            self.assertIn("vm_list", r.get("hint", ""))
+
+    def test_existing_path_still_switches(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            vmx = Path(td) / "Live.vmx"
+            vmx.write_text("", encoding="utf-8")
+            vm = VM.__new__(VM)
+            vm.cfg = {"vmx": ""}
+            vm._power_cache = None
+            r = vm.vm_use(str(vmx))
+            self.assertTrue(r["ok"])
+            self.assertEqual(r["vmx"], str(vmx.resolve()))
+
+
+class TestJsonRpcRequestValidation(unittest.TestCase):
+    """JSON-RPC 2.0 请求合法性：畸形请求必须回 -32600，通知必须静默。"""
+
+    def setUp(self):
+        self.vm = object()
+
+    def test_missing_method_is_invalid_request(self):
+        r = vm_mcp.handle(self.vm, {"jsonrpc": "2.0", "id": 1})
+        self.assertEqual(r["error"]["code"], -32600)
+        self.assertIn("method", r["error"]["message"])
+
+    def test_bad_jsonrpc_version_and_id_type(self):
+        for req in ({"jsonrpc": "1.0", "id": 1, "method": "ping"},
+                    {"jsonrpc": "2.0", "id": {"x": 1}, "method": "ping"},
+                    {"jsonrpc": "2.0", "id": True, "method": "ping"}):
+            with self.subTest(req=req):
+                r = vm_mcp.handle(self.vm, req)
+                self.assertEqual(r["error"]["code"], -32600)
+
+    def test_valid_notification_is_silent(self):
+        self.assertIsNone(vm_mcp.handle(
+            self.vm, {"jsonrpc": "2.0", "method": "tools/list"}))
+        # 畸形通知仍按协议规定回 id:null 错误，不能静默吞掉
+        r = vm_mcp.handle(self.vm, {"jsonrpc": "2.0", "method": ""})
+        self.assertEqual(r["error"]["code"], -32600)
+        self.assertIsNone(r["id"])
+
+    def test_ping_still_works(self):
+        r = vm_mcp.handle(self.vm, {"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        self.assertEqual(r["result"], {})
+
+
+class TestGuestExistsFailureIsNotAbsence(unittest.TestCase):
+    """vmrun 查询失败不能被当成"文件不存在"，否则会误导后续破坏性操作。"""
+
+    def setUp(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "C:\\VM\\test.vmx"}
+        self.vm = vm
+
+    def test_zero_means_exists(self):
+        self.vm._vmrun_raw = lambda *a, **kw: {"ok": True, "rc": 0, "out": "The file exists."}
+        self.assertEqual(self.vm.guest_file_exists("C:\\a.txt")["exists"], True)
+
+    def test_127_means_absent_and_ok(self):
+        self.vm._vmrun_raw = lambda *a, **k: {"ok": False, "rc": 127,
+                                              "out": "The file does not exist."}
+        r = self.vm.guest_dir_exists("C:\\missing")
+        self.assertEqual(r["exists"], False)
+        self.assertTrue(r["ok"])
+
+    def test_other_failure_is_reported(self):
+        for rc in (1, -1):
+            with self.subTest(rc=rc):
+                self.vm._vmrun_raw = lambda *a, rc=rc, **k: {
+                    "ok": False, "rc": rc, "out": "Login failed"}
+                r = vm_mcp.call_tool(self.vm, "vm_file",
+                                     {"action": "exists", "path": "C:\\x"})
+                self.assertTrue(r["isError"])
+                data = json.loads(r["content"][0]["text"])
+                self.assertIsNone(data["exists"])
+                self.assertFalse(data["ok"])
+                self.assertIn("无法确认", data["error"])
+
+
+class TestHttpChannelHardening(unittest.TestCase):
+    """HTTP 备用通道：超时校验、安装配置、常驻服务抗失控脚本。"""
+
+    def test_http_exec_rejects_invalid_timeout(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {}
+        vm.http_config = lambda cfg: {"host": "127.0.0.1", "port": 8080,
+                                      "path": "/vmmcp/", "token": "t", "timeout": 20}
+        from unittest import mock
+        for bad in (float("nan"), float("inf"), -1, 0, "fast", True):
+            with self.subTest(bad=bad):
+                with mock.patch("urllib.request.urlopen") as urlopen:
+                    with self.assertRaises(VMError):
+                        vm.http_exec("1", timeout=bad)
+                    urlopen.assert_not_called()
+
+    def test_config_derives_shorter_exec_timeout(self):
+        cfg = {"http": {"host": "127.0.0.1", "port": 8080, "timeout": 20}}
+        h = VM.http_config(cfg)
+        self.assertLess(h["exec_timeout"], h["timeout"])
+        self.assertGreaterEqual(h["exec_timeout"], 5)
+
+    def test_install_passes_exec_timeout_without_leaking_token(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {}
+        vm.host_root = Path(tempfile.mkdtemp(prefix="vmmcp-http-install-"))
+        vm.share = {"guest_root": "Z:\\D\\v"}
+        vm.verbose = False
+        vm._published = {}
+        vm.ensure_layout = lambda: None
+        vm.direct_available = lambda: True
+        vm.http_config = lambda cfg: {"host": "127.0.0.1", "port": 8080,
+                                      "path": "/vmmcp/", "token": "SECRET",
+                                      "timeout": 20, "exec_timeout": 17}
+        vm._vmrun_direct = lambda cmd, timeout=90: (0, "ok")
+        r = vm.http_install()
+        cfg = json.loads((vm.host_root / "http_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["exec_timeout"], 17)
+        self.assertNotIn("SECRET", json.dumps(r))
+
+    def test_server_has_body_limit_and_process_timeout(self):
+        text = (ROOT / "guest" / "http_server.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("ExecTimeoutSec", text)
+        self.assertIn("MaxBodyKB", text)
+        self.assertIn("WaitForExit($waitMs)", text)
+        self.assertIn("$proc.Kill()", text)
+        self.assertIn("HttpMethod -ne 'POST'", text)
+        self.assertIn("StringComparison]::Ordinal", text)
+        self.assertIn("ReadToEndAsync()", text)
+
+    def test_install_script_passes_exec_timeout(self):
+        text = (ROOT / "guest" / "http_install.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("-ExecTimeoutSec", text)
+        self.assertIn("$cfg.exec_timeout", text)
+
+    def test_guest_scripts_keep_utf8_bom(self):
+        # Windows PowerShell 5.1 把无 BOM 的 UTF-8 当 ANSI 解析；中文注释里的
+        # 字节被误读后可产生伪引号/括号，整份脚本直接语法错误（实测踩过）。
+        for p in (ROOT / "guest").glob("*.ps1"):
+            with self.subTest(script=p.name):
+                self.assertEqual(p.read_bytes()[:3], b"\xef\xbb\xbf")
+
+
+class TestArgumentHygiene(unittest.TestCase):
+    """参数对象不能被工具层悄悄改写，空列表也不能伪装成空对象。"""
+
+    def test_tools_call_empty_list_arguments_is_rejected(self):
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "vm_status", "arguments": []}}
+        r = vm_mcp.handle(object(), req)
+        self.assertEqual(r["error"]["code"], -32602)
+        self.assertIn("arguments", r["error"]["message"])
+
+    def test_call_tool_does_not_mutate_caller_dict(self):
+        class FakeVM:
+            def history(self, limit=10):
+                return {"ok": True, "limit": limit, "items": []}
+
+        args = {}
+        vm_mcp.call_tool(FakeVM(), "vm_history", args)
+        self.assertEqual(args, {}, "默认值注入不应污染调用方的 dict")
+
+
+class TestResponseBodyCaps(unittest.TestCase):
+    """HTTP / REST 响应必须限长，服务端异常输出不能撑爆 MCP 进程。"""
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+            self.off = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, n=-1):
+            if n is None or n < 0:
+                n = len(self.data) - self.off
+            chunk = self.data[self.off:self.off + n]
+            self.off += len(chunk)
+            return chunk
+
+    def test_http_exec_truncates_huge_response(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {}
+        vm.http_config = lambda cfg: {"host": "127.0.0.1", "port": 8080,
+                                      "path": "/vmmcp/", "token": "t", "timeout": 20}
+        from unittest import mock
+        huge = b"VMMCP_EXIT=0\n" + b"X" * 5000
+        with mock.patch.object(vmcore, "MAX_HTTP_RESPONSE", 500), \
+                mock.patch("urllib.request.urlopen",
+                           return_value=self.Resp(huge)):
+            code, out = vm.http_exec("1")
+        self.assertEqual(code, 0)
+        self.assertLess(len(out), 700)
+        self.assertIn("已截断", out)
+
+    def test_rest_read_capped_handles_bytes_and_stream(self):
+        self.assertIn("已截断",
+                      vmware_ext._read_capped(b"X" * 200, 50))
+        self.assertEqual(vmware_ext._read_capped(b"short", 50), "short")
+        self.assertEqual(vmware_ext._read_capped(self.Resp(b"abc"), 50), "abc")
+
+
+class TestInputGuardDetails(unittest.TestCase):
+    """边界校验的细节：保留文件名、溢出端口、布尔端口。"""
+
+    def test_windows_reserved_names_rejected(self):
+        for bad in ("CON", "nul.txt", "COM1", "LPT9.ps1", "report."):
+            with self.subTest(bad=bad):
+                with self.assertRaises(VMError):
+                    VM._safe_child_name(bad, "name")
+
+    def test_safe_port_rejects_overflow(self):
+        with self.assertRaises(VMError):
+            VM._safe_port(float("inf"))
+
+    def test_rest_port_rejects_bool(self):
+        with self.assertRaises(ValueError):
+            vmware_ext.safe_rest_port(True)
+
+
+class TestFailureIsNotSuccess(unittest.TestCase):
+    """查询/投递失败不能被伪装成正常结果，否则后续判断全错。"""
+
+    def test_power_query_failure_is_unknown_not_stopped(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "C:\\VM\\x.vmx"}
+        vm._power_cache = None
+        calls = []
+
+        def fake_vrun(*a, **kw):
+            calls.append(a)
+            return 1, "vmrun: could not connect"
+
+        vm._vmrun = fake_vrun
+        r = vm.power("status")
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["state"], "unknown")
+        self.assertIn("无法查询", r["error"])
+        # 失败结果不缓存：下一次仍要重新探测
+        vm.power("status")
+        self.assertEqual(len(calls), 2)
+
+    def test_submit_refuses_when_stale_result_cannot_be_removed(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("in", "run", "out", "debug"):
+                (root / name).mkdir()
+            stale = root / "out" / "job1.done"
+            stale.write_text("0", encoding="utf-8")
+            vm = VM.__new__(VM)
+            vm.host_root = root
+            vm.in_dir, vm.run_dir, vm.out_dir = root / "in", root / "run", root / "out"
+            vm.debug_dir, vm.verbose, vm._published = root / "debug", False, {}
+            vm.ensure_layout = lambda: None
+            vm._write_text_atomic = lambda *a, **kw: None
+            with mock.patch("pathlib.Path.unlink", side_effect=OSError("file locked")):
+                with self.assertRaisesRegex(VMError, "无法清理旧任务结果"):
+                    vm.submit("1", name="job1")
+            self.assertTrue(stale.is_file(), "清理失败不能继续投递，否则会读到旧输出")
+            self.assertFalse((root / "in" / "job1.ps1").exists())
+
+
+class TestCoreConfirmGates(unittest.TestCase):
+    """确认闸门下沉到 core：绕过 MCP/CLI 直接调 VM 也不能静默做破坏性操作。"""
+
+    def setUp(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "C:\\VM\\x.vmx"}
+        vm.verbose = False
+        calls = []
+        vm._vmrun = lambda *a, **kw: calls.append(a) or (0, "ok")
+        vm.vmcli = lambda *a, **kw: _CoreCli(calls)
+        vm.rest = lambda: _CoreRest(calls)
+        self.vm, self.calls = vm, calls
+
+    def test_lifecycle_write_needs_confirm(self):
+        for fn in (lambda: self.vm.vm_clone("D:\\clone.vmx"),
+                   lambda: self.vm.vm_create("new", "D:\\vms"),
+                   lambda: self.vm.vm_upgrade()):
+            r = fn()
+            self.assertTrue(r.get("preview"), r)
+            self.assertIn("confirm=true", r["message"])
+        self.assertEqual(self.calls, [], "未确认不能产生任何底层调用")
+
+    def test_clone_rejects_unsafe_arguments_even_when_confirmed(self):
+        bad = [
+            ("D:\\clone.vmx", "linked/../full", "", ""),
+            ("D:\\clone.vmx", "full", "snap\nname", ""),
+            ("C:\\VM\\x.vmx", "full", "", ""),  # 目标就是当前虚拟机自身
+            ("", "full", "", ""),
+        ]
+        for dest, ctype, snap, name in bad:
+            with self.subTest(dest=dest, ctype=ctype, snap=snap, name=name):
+                with self.assertRaises(VMError):
+                    self.vm.vm_clone(dest, ctype, snap, name, confirm=True)
+        self.assertEqual(self.calls, [], "参数校验失败不能产生任何底层调用")
+
+    def test_hardware_tools_template_rest_need_confirm(self):
+        cases = (
+            lambda: self.vm.hardware("disk", "purge", label="scsi0:0"),
+            lambda: self.vm.tools_action("install"),
+            lambda: self.vm.template_action("deploy", template_path="t.vmtx"),
+            lambda: self.vm.rest_action("vm", "delete", vm_id="vm-1"),
+        )
+        for fn in cases:
+            r = fn()
+            self.assertTrue(r.get("preview"), r)
+        self.assertEqual(self.calls, [])
+
+    def test_query_paths_are_still_read_only(self):
+        r = self.vm.hardware("chipset", "query")
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.calls, [])
+
+
+class _CoreCli:
+    def __init__(self, calls): self.calls = calls
+    def chipset_query(self): return {"ok": True}
+    def disk_purge(self, label): self.calls.append(("purge", label)); return {"ok": True}
+    def tools_install(self): self.calls.append(("tools",)); return {"ok": True}
+    def template_deploy(self, path, dest=None): self.calls.append(("deploy", path)); return {"ok": True}
+
+
+class _CoreRest:
+    def __init__(self, calls): self.calls = calls
+    def vm_delete(self, vm_id): self.calls.append(("delete", vm_id)); return {"ok": True}
+
+
+class TestConfigOverflowGuards(unittest.TestCase):
+    """配置里的超大整数不能把启动流程炸掉，也不能让客户机比主机更晚超时。"""
+
+    def test_huge_int_defaults_are_rejected_not_crashing(self):
+        import contextlib
+        import io
+        t_run = next(x for x in vm_mcp.TOOLS
+                     if x["name"] == "vm_run")["inputSchema"]["properties"]["timeout"]
+        t_type = next(x for x in vm_mcp.TOOLS
+                      if x["name"] == "vm_type")["inputSchema"]["properties"]["delay"]
+        orig = (t_run["default"], t_type["default"])
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                vm_mcp.apply_config_defaults({"default_timeout": 10 ** 400,
+                                              "type_delay": 10 ** 400})
+            self.assertEqual(t_run["default"], orig[0])
+            self.assertEqual(t_type["default"], orig[1])
+            self.assertIn("default_timeout", err.getvalue())
+            self.assertIn("type_delay", err.getvalue())
+        finally:
+            with contextlib.redirect_stderr(io.StringIO()):
+                vm_mcp.apply_config_defaults({"default_timeout": orig[0],
+                                              "type_delay": orig[1]})
+
+    def test_huge_mcp_max_text_is_capped(self):
+        import contextlib
+        import io
+        orig = vm_mcp.MAX_TEXT
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                vm_mcp.apply_config_defaults({"mcp_max_text": 10 ** 400})
+            self.assertEqual(vm_mcp.MAX_TEXT, vm_mcp._MAX_CONFIG_TEXT)
+            self.assertIn("mcp_max_text", err.getvalue())
+        finally:
+            vm_mcp.MAX_TEXT = orig
+
+    def test_http_config_rejects_huge_int_timeout(self):
+        cfg = {"http": {"host": "127.0.0.1", "port": 8080, "timeout": 10 ** 400}}
+        with self.assertRaisesRegex(VMError, "http 配置错误"):
+            VM.http_config(cfg)
+
+    def test_short_http_timeout_gets_shorter_exec_timeout(self):
+        h = VM.http_config({"http": {"host": "127.0.0.1", "port": 8080, "timeout": 4}})
+        self.assertLess(h["exec_timeout"], h["timeout"])
+        self.assertEqual(h["exec_timeout"], 1)
+
+    def test_install_script_keeps_short_exec_timeout(self):
+        text = (ROOT / "guest" / "http_install.ps1").read_text(encoding="utf-8-sig")
+        self.assertNotIn("$execTimeout -lt 5", text,
+                         "客户机不能把主机推导的 1~4 秒上限又钳回 5 秒")
+        self.assertIn("$execTimeout -lt 1", text)
+
+    def test_missing_share_and_vnc_give_friendly_errors(self):
+        with self.assertRaisesRegex(VMError, "share.host_root"):
+            VM({"vmx": "x.vmx"})
+        vm = VM.__new__(VM)
+        vm.cfg = {"share": {"host_root": "C:/share"}}
+        with self.assertRaises(vmcore.VNCUnavailable):
+            vm._vnc_cfg()
+        self.assertFalse(vm.vnc_alive(), "未配置 VNC 不应让 status/doctor 抛异常")
+
+    def test_malformed_config_types_give_clear_errors(self):
+        with self.assertRaisesRegex(VMError, "http 配置错误"):
+            VM.http_config({"http": "oops"})
+        with self.assertRaisesRegex(VMError, "token"):
+            VM.http_config({"http": {"host": "127.0.0.1", "token": ""}})
+        with self.assertRaisesRegex(VMError, "token"):
+            VM.http_config({"http": {"host": "127.0.0.1", "token": 'bad"token'}})
+        with self.assertRaisesRegex(VMError, "host"):
+            VM.http_config({"http": {"host": "bad host", "token": "t"}})
+        from unittest import mock
+        vm = VM.__new__(VM)
+        vm.cfg = {"guest": "oops", "vmx": ""}
+        with mock.patch.object(vmcore, "find_vmrun",
+                               return_value=Path("C:/vmrun.exe")):
+            self.assertFalse(vm.direct_available(), "类型错误的凭据不能当成可用")
+
+
+class TestOutputBudget(unittest.TestCase):
+    """外部进程/工具文本都必须受 MCP 响应预算约束，且已截断的文本不重复截断。"""
+
+    def test_vmcli_output_is_capped(self):
+        from unittest import mock
+        import types
+        proc = types.SimpleNamespace(stdout="X" * (vmware_ext._MAX_VMCLI_OUTPUT + 100),
+                                     stderr="", returncode=0)
+        cli = vmware_ext.VMCli(vmcli_path="vmcli.exe")
+        with mock.patch.object(vmware_ext.VMCli, "available",
+                               new_callable=mock.PropertyMock, return_value=True), \
+                mock.patch("subprocess.run", return_value=proc):
+            r = cli._run("Chipset", "query")
+        self.assertIn("output", r)
+        self.assertIn("已截断", r["output"])
+        self.assertLess(len(r["output"]), vmware_ext._MAX_VMCLI_OUTPUT + 200)
+
+    def test_text_is_clipped_once(self):
+        orig = vm_mcp.MAX_TEXT
+        try:
+            vm_mcp.MAX_TEXT = 300
+            once = vm_mcp._text("X" * 1000)["content"][0]["text"]
+            self.assertIn("中间省略", once)
+            twice = vm_mcp._text(once, preclipped=True)["content"][0]["text"]
+            self.assertEqual(once, twice, "显式声明已截断后不应二次截断")
+            self.assertLessEqual(len(once), 600)
+            # 读取器自己的"已截断"只代表 4MB/8MB 上限，仍要受 MCP 预算二次收敛
+            reader_capped = "响应体过大，已截断\n" + "Y" * 1000
+            self.assertIn("中间省略",
+                          vm_mcp._text(reader_capped)["content"][0]["text"])
+            # 回归：正文里出现"中间省略"不能让超长响应绕过预算。
+            # 旧实现靠内容猜"是否已截断"，客户机脚本输出这四个字就能绕过。
+            forged = "中间省略\n" + "Z" * 1000
+            out = vm_mcp._text(forged)["content"][0]["text"]
+            self.assertLessEqual(len(out), 600)
+            self.assertNotEqual(out, forged)
+        finally:
+            vm_mcp.MAX_TEXT = orig
+
+
+    def test_clip_hint_in_output_cannot_bypass_budget(self):
+        """正文含"中间省略"不能冒充已截断文本——旧实现因此可被脚本绕过。"""
+        orig = vm_mcp.MAX_TEXT
+        try:
+            vm_mcp.MAX_TEXT = 200
+            for forged in ("中间省略", "响应体过大，已截断", "HTTP 响应超过"):
+                with self.subTest(hint=forged):
+                    payload = forged + "\n" + "Z" * 1000
+                    out = vm_mcp._text(payload)["content"][0]["text"]
+                    self.assertLessEqual(len(out), 600)
+                    self.assertNotEqual(out, payload)
+        finally:
+            vm_mcp.MAX_TEXT = orig
+
+
+class TestSnapshotArgSafety(unittest.TestCase):
+    """快照名会作为 vmrun 位置参数，空值/控制字符必须在入口挡住。"""
+
+    def test_snapshot_names_are_validated_before_vmrun(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "C:\\VM\\x.vmx"}
+        vm.verbose = False
+        calls = []
+        vm._vmrun_raw = lambda *a, **kw: calls.append(a) or (0, "")
+        bad = ("snap\nname", "snap\tname", "   ", "")
+        for name in bad:
+            with self.subTest(name=name):
+                with self.assertRaises(VMError):
+                    vm.snapshot_create(name)
+                with self.assertRaises(VMError):
+                    vm.snapshot_revert(name, confirm=True)
+                with self.assertRaises(VMError):
+                    vm.snapshot_delete(name, confirm=True)
+        self.assertEqual(calls, [], "非法快照名不能产生任何 vmrun 调用")
+
+
+class TestBatchRollback(unittest.TestCase):
+    """并行批量投递中途失败时，不能把已落盘的前半批留给常驻 agent 执行。"""
+
+    def test_pending_jobs_are_removed_when_later_submit_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir = root / "in"
+            in_dir.mkdir()
+            vm = VM.__new__(VM)
+            vm.cfg = {"default_timeout": 10, "prefer_direct": False}
+            vm.verbose = False
+            vm.in_dir = in_dir
+            vm.ensure_layout = lambda: None
+            vm.log = lambda *a: None
+            vm.agent_alive = lambda: True
+
+            def fake_submit(script, name=None):
+                if "second" in script:
+                    raise VMError("投递失败")
+                job = "first"
+                (in_dir / (job + ".ps1")).write_text(script, encoding="utf-8")
+                return job
+
+            vm.submit = fake_submit
+            with self.assertRaisesRegex(VMError, "投递失败"):
+                vm.batch(["first", "second"], parallel=True)
+            self.assertFalse((in_dir / "first.ps1").exists(),
+                             "整批失败时不能留下未触发的半个批次")
+
+
+class TestRound43Hardening(unittest.TestCase):
+    """第四十三轮：配置类型、清理结果、模糊匹配、执行器触发与 CLI 错误路径。"""
+
+    def test_init_requires_vmx(self):
+        with self.assertRaisesRegex(VMError, "vmx"):
+            VM({"share": {"host_root": "C:/share"}})
+
+    def test_doctor_tolerates_wrong_guest_type(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            vm = VM.__new__(VM)
+            vm.cfg = {"vmx": "x.vmx", "guest": "oops"}
+            vm.verbose = False
+            vm.host_root = Path(td)
+            vm.power = lambda a: {"state": "stopped"}
+            vm.vnc_alive = lambda: False
+            vm.ensure_layout = lambda: None
+            vm.direct_available = lambda: False
+            vm.agent_alive = lambda: False
+            report = vm.doctor()
+            self.assertIn("checks", report)
+            direct = next(c for c in report["checks"] if c["name"] == "直连通道")
+            self.assertIn("未配置 guest 凭据", direct["detail"])
+
+    def test_clean_reports_failed_deletions(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out = root / "out"
+            out.mkdir()
+            done = out / "old.done"
+            done.write_text("0", encoding="utf-8")
+            log = out / "old.txt"
+            log.write_text("output", encoding="utf-8")
+            old = __import__("time").time() - 7200
+            os.utime(done, (old, old))
+            os.utime(log, (old, old))
+            vm = VM.__new__(VM)
+            vm.cfg = {}
+            vm.verbose = False
+            vm.out_dir, vm.run_dir = out, root / "run"
+            vm.ensure_layout = lambda: None
+            vm.log = lambda *a: None
+            with mock.patch("pathlib.Path.unlink", side_effect=OSError("file locked")):
+                r = vm.clean(hours=0, keep=0)
+            self.assertFalse(r["ok"], "删除失败时不能仍报 ok=true")
+            self.assertEqual(r["removed"], 0)
+            self.assertTrue(r["failed"])
+            self.assertIn("file locked", r["failed"][0]["error"])
+
+    def test_guest_path_outside_root_is_vmerror(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            vm = VM.__new__(VM)
+            vm.host_root = Path(td)
+            vm.share = {"guest_root": "C:\\share"}
+            with self.assertRaisesRegex(VMError, "不在共享盘内"):
+                vm.guest_path(Path(td) / ".." / "outside.txt")
+
+    def test_vm_list_rejects_unknown_source(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {}
+        with self.assertRaisesRegex(VMError, "source"):
+            vm.vm_list("bogus")
+
+    def test_vm_use_ambiguous_match_returns_candidates(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            a = Path(td) / "vmA.vmx"
+            b = Path(td) / "vmB.vmx"
+            a.write_text("", encoding="utf-8")
+            b.write_text("", encoding="utf-8")
+            vm = VM.__new__(VM)
+            vm.cfg = {"vmx": str(a)}
+            vm.verbose = False
+            vm._power_cache = None
+            vm.vm_list = lambda *args, **kw: {"vms": [
+                {"name": "vmA", "path": str(a), "source": "scan"},
+                {"name": "vmB", "path": str(b), "source": "rest"}]}
+            r = vm.vm_use("vm")
+            self.assertFalse(r["ok"])
+            self.assertEqual(len(r["candidates"]), 2)
+            self.assertEqual(vm.cfg["vmx"], str(a), "歧义时不能偷偷切换目标")
+
+    def test_dispatch_helpers_reject_non_string_actions(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {}
+        with self.assertRaisesRegex(VMError, "group"):
+            vm.hardware(None, "query")
+        with self.assertRaisesRegex(VMError, "action"):
+            vm.tools_action(123)
+        with self.assertRaisesRegex(VMError, "action"):
+            vm.template_action(123)
+        with self.assertRaisesRegex(VMError, "group"):
+            vm.rest_action(None, "list")
+
+    def test_batch_no_trigger_rolls_back_and_reports(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = Path(td) / "in"
+            in_dir.mkdir()
+            vm = VM.__new__(VM)
+            vm.cfg = {"prefer_direct": False, "default_timeout": 5}
+            vm.verbose = False
+            vm.in_dir = in_dir
+            vm.ensure_layout = lambda: None
+            vm.log = lambda *a: None
+            vm.launch = lambda: None
+            vm.agent_alive = lambda: False
+
+            def fake_submit(script, name=None):
+                (in_dir / "job1.ps1").write_text(script, encoding="utf-8")
+                return "job1"
+
+            vm.submit = fake_submit
+            r = vm.batch(["whoami"], parallel=True)
+            self.assertFalse(r["ok"])
+            self.assertFalse(r["triggered"])
+            self.assertIn("均无法触发", r["error"])
+            self.assertFalse((in_dir / "job1.ps1").exists())
+
+    def test_cli_wraps_value_and_os_errors(self):
+        import argparse
+        from unittest import mock
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--config")
+        parser.set_defaults(func=lambda vm, a: 0, verbose=False)
+        for exc, label in ((ValueError("bad port"), "参数错误"),
+                           (OSError("disk busy"), "系统错误")):
+            with self.subTest(label=label):
+                class Boom:
+                    def __init__(self, *a, **kw):
+                        raise exc
+                with mock.patch.object(vmctl, "build_parser", return_value=parser), \
+                        mock.patch.object(vmctl.Config, "load", return_value={}), \
+                        mock.patch.object(vmctl, "VM", Boom), \
+                        mock.patch("builtins.print") as pr:
+                    self.assertEqual(vmctl.main(["--config", "x"]), 2)
+                texts = [str(c) for c in pr.call_args_list]
+                self.assertTrue(any(label in t for t in texts), texts)
+
+    def test_agent_script_validates_interval_and_lock(self):
+        text = (ROOT / "guest" / "agent.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("if ($IntervalSeconds -lt 1)", text)
+        self.assertIn("if ($IntervalSeconds -gt 3600)", text)
+        self.assertIn("CommandLine -like '*agent.ps1*'", text)
+
+
+class TestRound100Hardening(unittest.TestCase):
+    """第 100+ 点优化：核心层校验 helper、脱敏、竞态容错、配置规范化。"""
+
+    def setUp(self):
+        global mock
+        from unittest import mock as _mock
+        mock = _mock
+
+    def test_safe_text_rejects_types_control_chars_and_oversize(self):
+        for bad in (None, 123, ["x"]):
+            with self.subTest(bad=bad), self.assertRaises(VMError):
+                VM._safe_text(bad, "x")
+        with self.assertRaises(VMError):
+            VM._safe_text("a\nb", "x")
+        with self.assertRaises(VMError):
+            VM._safe_text("x" * 10, "x", max_len=5)
+        self.assertEqual(VM._safe_text("  ok  ", "x"), "  ok  ")
+        self.assertEqual(VM._safe_text("", "x", allow_empty=True), "")
+
+    def test_safe_timeout_and_int(self):
+        for bad in (0, -1, float("nan"), float("inf"), "abc", True, 10 ** 9):
+            with self.subTest(bad=bad), self.assertRaises(VMError):
+                VM._safe_timeout(bad, "t", maximum=100)
+        self.assertEqual(VM._safe_timeout("5", "t"), 5.0)
+        for bad in (True, 1.5, "x", -1, 10 ** 12):
+            with self.subTest(bad=bad), self.assertRaises(VMError):
+                VM._safe_int(bad, "n", maximum=100)
+        self.assertEqual(VM._safe_int("3", "n"), 3)
+
+    def test_click_validates_coordinates(self):
+        vm = VM.__new__(VM)
+        for bad in (-1, 70000, "abc", True):
+            with self.subTest(bad=bad), self.assertRaises(VMError):
+                vm.click(bad, 0)
+        with self.assertRaises(VMError):
+            vm.click(1, 2, button=9)
+
+    def test_type_text_rejects_non_ascii_and_prompts_paste(self):
+        vm = VM.__new__(VM)
+        with self.assertRaisesRegex(VMError, "paste_text"):
+            vm.type_text("中文")
+
+    def test_key_rejects_empty_combo(self):
+        vm = VM.__new__(VM)
+        with self.assertRaises(VMError):
+            vm.key("   ")
+
+    def test_guest_paths_reject_control_chars(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "C:\\x.vmx"}
+        vm._vmrun_raw = mock.Mock(return_value={"ok": True, "rc": 0, "out": ""})
+        for fn in (vm.guest_file_exists, vm.guest_dir_exists, vm.guest_list_dir,
+                   vm.guest_file_delete):
+            with self.subTest(fn=fn.__name__), self.assertRaises(VMError):
+                fn("C:\\a\nb")
+        vm._vmrun_raw.assert_not_called()
+
+    def test_variable_and_device_reject_control_chars(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "C:\\x.vmx"}
+        vm._vmrun_raw = mock.Mock(return_value={"ok": True, "rc": 0, "out": ""})
+        with self.assertRaises(VMError):
+            vm.variable_read("bad\nname")
+        with self.assertRaises(VMError):
+            vm.device_switch("dev\x00ice", confirm=True)
+        vm._vmrun_raw.assert_not_called()
+
+    def test_power_rejects_non_string_action(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"vmx": "C:\\x.vmx"}
+        with self.assertRaises(VMError):
+            vm.power(["status"])
+
+    def test_vmkdir_security_helpers(self):
+        """_safe_child_name 的保留名与结尾点空格在批量校验中仍生效。"""
+        for bad in ("CON", "nul.txt", "com1", "a.", "b.."):
+            with self.subTest(bad=bad), self.assertRaises(VMError):
+                VM._safe_child_name(bad, "name")
+
+    def test_read_result_handles_oserror(self):
+        vm = VM.__new__(VM)
+        vm.out_dir = Path(tempfile.mkdtemp())
+        done = vm.out_dir / "j.done"
+        done.write_text("0", encoding="utf-8")
+        original = Path.read_text
+        def boom(self, *a, **k):
+            if self.name == "j.done":
+                raise OSError("locked")
+            return original(self, *a, **k)
+        with mock.patch.object(Path, "read_text", boom):
+            self.assertIsNone(vm._read_result("j"))
+
+    def test_vmrun_direct_redacts_credentials(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"guest": {"user": "u", "password": "SUPERSECRET"},
+                  "vmx": "C:\\x.vmx"}
+        vm.verbose = False
+        with mock.patch("vmcore.subprocess.run") as run:
+            run.return_value = mock.Mock(
+                returncode=0,
+                stdout="error used password SUPERSECRET here",
+                stderr="")
+            with mock.patch("vmcore.find_vmrun", return_value=Path("C:\\vmrun.exe")), \
+                    mock.patch.object(VM, "direct_available", return_value=True):
+                _, out = vm._vmrun_direct("whoami")
+        self.assertNotIn("SUPERSECRET", out)
+        self.assertIn("***", out)
+
+    def test_normalize_timing_config(self):
+        vm = VM.__new__(VM)
+        vm.cfg = {"default_timeout": "fast", "launch_retries": -5,
+                  "agent_heartbeat_seconds": float("nan"), "type_delay": 999}
+        vm._normalize_timing_config()
+        self.assertEqual(vm.cfg["default_timeout"], 120.0)
+        self.assertEqual(vm.cfg["launch_retries"], 3)
+        self.assertEqual(vm.cfg["agent_heartbeat_seconds"], 10.0)
+        self.assertEqual(vm.cfg["type_delay"], 0.012)
+
+    def test_vmcli_positive_and_rest_power_state(self):
+        with self.assertRaises(ValueError):
+            vmware_ext.VMCli._positive(0, "x")
+        with self.assertRaises(ValueError):
+            vmware_ext.VMCli._positive(True, "x")
+        self.assertEqual(vmware_ext.VMCli._positive("4", "x"), 4)
+        with self.assertRaises(ValueError):
+            vmware_ext.VMwareRest(timeout=float("inf"))
+        rest = vmware_ext.VMwareRest()
+        r = rest.power_set("vm-1", "bogus")
+        self.assertFalse(r["ok"])
+        self.assertIn("state", r["error"])
+
+    def test_http_server_script_validates_params(self):
+        text = (ROOT / "guest" / "http_server.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("if ($Port -lt 1 -or $Port -gt 65535)", text)
+        self.assertIn("if ($ExecTimeoutSec -lt 1", text)
+        self.assertIn("if ($MaxBodyKB -lt 1", text)
+        rtext = (ROOT / "guest" / "r.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("$null -ne $output", rtext)
+        atext = (ROOT / "guest" / "agent.ps1").read_text(encoding="utf-8-sig")
+        self.assertIn("Remove-Item -LiteralPath $LockF", atext)
+
+    def test_mcp_tools_call_requires_name(self):
+        vm = mock.Mock()
+        r = vm_mcp.handle(vm, {"jsonrpc": "2.0", "id": 1,
+                               "method": "tools/call", "params": {"arguments": {}}})
+        self.assertEqual(r["error"]["code"], -32602)
+
+    def test_mcp_number_string_overflow_guard(self):
+        vm = mock.Mock()
+        r = vm_mcp.handle(vm, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": "vm_result",
+                                          "arguments": {"job": "j", "head": "9" * 100}}})
+        text = r["result"]["content"][0]["text"]
+        self.assertIn("过长", text)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from vmcore import VM, Config, VMError
+from vmtunnel import McpTunnel, TunnelError, X64dbgBridge
 
 SERVER_NAME = "vmware-workstation-mcp"
 SERVER_VERSION = "3.0.0"
@@ -326,12 +327,16 @@ TOOLS = [
     # ---- 网络 / Tools / 端口转发 ----
     {
         "name": "vm_net",
-        "description": "网络与 Tools：ip 取客户机IP(wait=true 可等待) / host_networks 列主机虚拟网络 / tools 查 VMware Tools 状态 / pf_list 列端口转发 / pf_set 添加端口转发 / pf_del 删除端口转发(需 confirm)。",
+        "description": "网络与 Tools：ip 取客户机IP(wait=true 可等待) / host_networks 列主机虚拟网络 / tools 查 VMware Tools 状态 / pf_list 列端口转发 / pf_set 添加端口转发 / pf_del 删除端口转发(需 confirm)。mcp_tunnel_* 转发客户机内 TCP 型 MCP（如 IDA Nexus）；x64dbg_bridge_* 为客户机 x64dbg-mcp 建 stdio→TCP 桥（默认 25132，宿主机直连）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["ip", "host_networks", "tools",
-                                                      "pf_list", "pf_set", "pf_del"]},
+                                                      "pf_list", "pf_set", "pf_del",
+                                                      "mcp_tunnel_status", "mcp_tunnel_start",
+                                                      "mcp_tunnel_stop",
+                                                      "x64dbg_bridge_status", "x64dbg_bridge_start",
+                                                      "x64dbg_bridge_stop"]},
                 "wait": {"type": "boolean", "description": "ip 时是否等待客户机拿到 IP", "default": False},
                 "network": {"type": "string", "description": "虚拟网络名，如 vmnet8（pf_* 用）", "default": ""},
                 "protocol": {"type": "string", "description": "tcp/udp，默认 tcp", "default": "tcp"},
@@ -339,6 +344,9 @@ TOOLS = [
                 "guest_ip": {"type": "string", "description": "客户机 IP", "default": ""},
                 "guest_port": {"type": "integer", "description": "客户机端口", "default": 0},
                 "description": {"type": "string", "default": ""},
+                "target_port": {"type": "integer", "description": "mcp_tunnel：客户机内 MCP 端口（默认 2513，IDA Nexus）", "default": 0},
+                "listen_port": {"type": "integer", "description": "mcp_tunnel：客户机 relay 监听端口（默认 25131）", "default": 0},
+                "bridge_port": {"type": "integer", "description": "x64dbg_bridge：客户机 stdio→TCP 桥接端口（默认 25132，宿主机直连）", "default": 0},
                 "confirm": {"type": "boolean", "description": "pf_set/pf_del 需传 true 才执行", "default": False},
             },
             "required": ["action"],
@@ -574,8 +582,35 @@ TOOLS = [
 # --------------------------------------------------------------------------
 # 工具实现
 # --------------------------------------------------------------------------
-def _text(s: str, is_error: bool = False) -> dict:
+# 已经由 _clip 截断过的文本不再二次截断，否则会叠加两个"中间省略"提示、
+# 把可读的头尾重新切碎。这里必须在调用点显式声明，不能靠正文里有没有
+# "中间省略"来猜：客户机脚本输出这几个字就能让任意长的响应绕过 mcp_max_text。
+# REST / HTTP 读取器自己的"响应体已截断"只代表 4MB/8MB 上限，远大于 MCP 预算，
+# 仍由各调用点决定是否需要在 _text 里继续收敛。
+
+
+def _text(s: str, is_error: bool = False, preclipped: bool = False) -> dict:
+    if not isinstance(s, str):
+        s = str(s)
+    if not preclipped:
+        s = _clip(s)
     return {"content": [{"type": "text", "text": s}], "isError": is_error}
+
+
+def _is_error(r) -> bool:
+    """统一判断工具结果的 isError：确认预览不是执行失败。
+
+    破坏性操作的"预览"（未传 confirm）由 core 闸门返回 {ok:False, preview:True}。
+    它表示"等待用户确认"的正常交互，不应标成 isError —— 否则 AI 客户端会把
+    需要确认当成调用失败并可能放弃操作。此前 MCP 层提前拦截的分支用
+    `_text(..., False)`，而闸门下沉的分支用 `not r.get('ok')`（=True），
+    同类预览给出相反的信号。集中到这里保证全部一致。
+    """
+    if not isinstance(r, dict):
+        return True
+    if r.get("preview"):
+        return False
+    return not r.get("ok", False)
 
 
 def _safe_cut(s: str) -> str:
@@ -591,6 +626,10 @@ def _safe_cut(s: str) -> str:
 
 def _clip(text: str, job: str | None = None) -> str:
     """限制单条返回的正文长度：留头 + 留尾，中间省略，并给出取全文的正确方法。"""
+    # 孤立 surrogate（来自客户机 UTF-16 日志）会让 json.dumps 失败；
+    # 先替换掉，避免一条坏日志拖垮整个响应序列化。
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in text):
+        text = text.encode("utf-8", "replace").decode("utf-8", "replace")
     limit = max(200, MAX_TEXT)  # 防御：直接改模块变量或非法配置时也不能切出负片段
     if len(text) <= limit:
         return text
@@ -671,6 +710,27 @@ _NONNEG_KEYS = {
 # delay 10s/字符已极端超出正常输入速度。
 _MAX_KEYS = {"timeout": 3600, "delay": 10}
 
+# 这些参数运行时要求严格正数（_safe_timeout 要求 >0）：0 不算负数会通过
+# apply_config_defaults 的非负检查，却被注入 schema default 后在 run() 里
+# 变成"总预算 0、立即超时"的混乱行为。delay=0 是合法的（无延迟），不在此列。
+_POSITIVE_KEYS = {"timeout"}
+
+# 配置里的 mcp_max_text 是"允许返回多少文本"的总闸门。过大（例如手滑写成
+# 10**12）虽不会立刻崩，但一次日志就能让 stdio 写出 GB 级响应把客户端拖死。
+# 200 万字符已远超正常排查需要；再大请用 CLI 直接看文件。
+_MAX_CONFIG_TEXT = 2_000_000
+
+
+def _is_finite_number(value) -> bool:
+    """判断数值是否有限；整数任意大都是有限的，不能先转 float（会 OverflowError）。"""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
 # 端口上限：0 是"未提供"哨兵（由下游按需校验），但 >65535 一定非法，
 # 早拦住可避免拼接出无效 REST URL / vmrun 参数。
 _PORT_KEYS = {"port", "host_port", "guest_port"}
@@ -693,6 +753,12 @@ _CONFIG_DEFAULTS = {
     "type_delay": [("vm_type", "delay")],
     # launch_retries / agent_heartbeat_seconds 目前不通过 MCP 参数暴露，留在 CLI/内部使用。
 }
+
+
+def _short_repr(value, limit: int = 80) -> str:
+    """配置值的简短表示：手滑写成 10**400 这类超长数字时，启动日志不该刷几 KB。"""
+    s = repr(value)
+    return s if len(s) <= limit else s[:limit] + f"...(共 {len(s)} 字符)"
 
 
 def apply_config_defaults(cfg) -> None:
@@ -721,28 +787,44 @@ def apply_config_defaults(cfg) -> None:
                 reasons.append(f"需要{_TYPE_LABEL.get(want, want)}，实际 {type(val).__name__}")
             if (want in ("integer", "number") and isinstance(val, (int, float))
                     and not isinstance(val, bool)):
-                import math
-                if not math.isfinite(val):
+                # 超大整数（如 10**400）转 float 会 OverflowError；整数本身是有限值，
+                # 直接放行给下面的 _MAX_KEYS 上限判断即可，不能在这里崩掉启动流程。
+                if not _is_finite_number(val):
                     reasons.append("必须是有限数值")
             if (param in _NONNEG_KEYS and isinstance(val, (int, float))
                     and not isinstance(val, bool) and val < 0):
                 reasons.append("不能为负数")
+            if (param in _POSITIVE_KEYS and isinstance(val, (int, float))
+                    and not isinstance(val, bool) and val <= 0):
+                reasons.append("必须大于 0")
             if (param in _MAX_KEYS and isinstance(val, (int, float))
                     and not isinstance(val, bool) and val > _MAX_KEYS[param]):
                 reasons.append(f"不能超过 {_MAX_KEYS[param]}")
             if reasons:
-                print(f"[vm_mcp] 配置项 {key}={val!r} 对 {tool}/{param} 无效"
-                      f"（{'、'.join(reasons)}），保留默认值 {spec.get('default')!r}",
+                print(f"[vm_mcp] 配置项 {key}={_short_repr(val)} 对 {tool}/{param} 无效"
+                      f"（{'、'.join(reasons)}），保留默认值 {_short_repr(spec.get('default'))}",
                       file=sys.stderr)
                 continue
             spec["default"] = val
     # 截断上限也可由配置调节（日志场景可调大），所有引用 MAX_TEXT 的地方自动生效。
     # 必须设下限：负数会让 _clip 的 head_n/tail_n 为负，切出畸形正文和错误的省略计数。
-    if cfg.get("mcp_max_text"):
+    if "mcp_max_text" in cfg:
         try:
-            want = int(cfg["mcp_max_text"])
-        except (TypeError, ValueError):
+            raw = cfg["mcp_max_text"]
+            if raw is None:
+                raise ValueError("不能为 null")
+            # int(inf) 抛 OverflowError（不在 TypeError/ValueError 之列），
+            # 会让 MCP 服务端启动刷栈崩溃；先校验有限性（大整数本身合法）。
+            if not _is_finite_number(raw):
+                raise ValueError("必须是有限数值")
+            want = int(raw)
+        except (TypeError, ValueError, OverflowError):
             want = 18000
+        if want > _MAX_CONFIG_TEXT:
+            print(f"[vm_mcp] 配置项 mcp_max_text={_short_repr(want)} 超过上限 "
+                  f"{_MAX_CONFIG_TEXT}，已收敛到上限；需要完整原文请用 CLI",
+                  file=sys.stderr)
+            want = _MAX_CONFIG_TEXT
         MAX_TEXT = max(200, want)  # 太小连提示都放不下，200 是可用下限
     _DEFAULTS = _build_defaults()
 
@@ -752,6 +834,11 @@ _DEFAULTS = _build_defaults()
 
 
 def call_tool(vm: VM, name: str, args: dict) -> dict:
+    # 默认值注入和数值字符串转换会改写 args；调用方（批量测试/其他工具）常常
+    # 复用同一个 dict，原地改写会让下一次调用继承上一次的隐式参数。
+    if not isinstance(args, dict):
+        return _text("arguments 必须是对象", True)
+    args = dict(args)
     try:
         # name 必须是字符串：传 list/dict 会让 _REQUIRED.get(name) 抛
         # "unhashable type" 并把 traceback 泄漏给客户端（曾真实复现）。
@@ -790,9 +877,16 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             raw = args[key]
             if want in ("integer", "number") and isinstance(raw, str):
                 s = raw.strip()
-                if re.fullmatch(r"-?\d+", s):
+                # 超长数字字符串：Python 3.11+ 对 int() 有 4300 位限制，
+                # 直接转换会抛 ValueError 被当成"意外异常"回一屏堆栈。
+                if len(s) > 64:
+                    return _text(f"{name} 参数 {key} 数字字符串过长", True)
+                # 用显式 [0-9] 而非 \d：Python 的 \d 匹配全角/阿拉伯/天城文数字，
+                # 会让 '１２３' 被静默转成 123，与 '+123'（拒绝）不一致。
+                # 只接受 ASCII 十进制，避免非预期输入被当成正确值。
+                if re.fullmatch(r"-?[0-9]+", s):
                     args[key] = int(s)
-                elif want == "number" and re.fullmatch(r"-?\d+\.\d+", s):
+                elif want == "number" and re.fullmatch(r"-?[0-9]+\.[0-9]+", s):
                     args[key] = float(s)
             check = _TYPE_CHECKS.get(want)
             if check and not check(args[key]):
@@ -806,9 +900,16 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                     and not math.isfinite(args[key]):
                 return _text(f"{name} 参数 {key} 必须是有限数值"
                              f"（收到 {args[key]!r}）；NaN/Infinity 不是合法数值", True)
-            if key in _NONNEG_KEYS and args[key] < 0:
+            if (key in _NONNEG_KEYS
+                    and isinstance(args[key], (int, float))
+                    and not isinstance(args[key], bool) and args[key] < 0):
                 return _text(f"{name} 参数 {key} 不能为负数（收到 {args[key]}）", True)
-            if key in _MAX_KEYS and args[key] > _MAX_KEYS[key]:
+            if (key in _POSITIVE_KEYS
+                    and isinstance(args[key], (int, float))
+                    and not isinstance(args[key], bool) and args[key] <= 0):
+                return _text(f"{name} 参数 {key} 必须大于 0（收到 {args[key]}）", True)
+            if (key in _MAX_KEYS and isinstance(args[key], (int, float))
+                    and not isinstance(args[key], bool) and args[key] > _MAX_KEYS[key]):
                 return _text(f"{name} 参数 {key} 不能超过 {_MAX_KEYS[key]}（收到 {args[key]}）；"
                              f"过大会让进程长时间无响应", True)
             if key in _PORT_KEYS and args[key] > 65535:
@@ -830,7 +931,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             r = vm.run(script, timeout=args.get("timeout"),
                        no_direct=args.get("no_direct", False),
                        direct_only=args.get("direct_only", False))
-            return _text(_fmt(r), not r["ok"])
+            return _text(_fmt(r), not r["ok"], preclipped=True)
 
         if name == "vm_exec":
             cmd = args.get("command") or ""
@@ -839,7 +940,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             r = vm.exec(cmd, timeout=args.get("timeout"),
                         no_direct=args.get("no_direct", False),
                         direct_only=args.get("direct_only", False))
-            return _text(_fmt(r), not r["ok"])
+            return _text(_fmt(r), not r["ok"], preclipped=True)
 
         if name == "vm_screenshot":
             return _text(vm.screenshot(args.get("path")))
@@ -862,7 +963,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
 
         if name == "vm_power":
             r = vm.power(args["action"])
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_agent":
             act = args["action"]
@@ -904,7 +1005,8 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             body = _MARKER_RE.sub("", r["output"]).strip()
             body = _clip(body, r["job"])
             r["output"] = body
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r["ok"])
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r["ok"],
+                         preclipped=True)
 
         if name == "vm_clean":
             dry = args.get("dry_run", False)
@@ -920,7 +1022,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                                 f"确认请传 confirm=true；只想看清单可传 dry_run=true。"},
                     ensure_ascii=False, indent=2), False)
             r = vm.clean(hours=hours, keep=keep, dry_run=dry)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_snapshot":
             act = args["action"]
@@ -935,15 +1037,17 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                                        and_children=args.get("and_children", False))
             else:
                 return _text(f"未知快照操作：{act}", True)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_pause":
             r = vm.pause(resume=args.get("resume", False))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r["ok"])
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_file":
             act = args["action"]
             p = args["path"]
+            if not isinstance(p, str) or not p.strip():
+                return _text("vm_file 需要非空 path", True)
             c = args.get("confirm", False)
             if act in ("put", "get") and not args.get("local_path"):
                 return _text(f"vm_file {act} 需要用 local_path 指定主机侧路径", True)
@@ -969,20 +1073,64 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                 r = vm.guest_rename(p, args["new_path"], confirm=c)
             else:
                 return _text(f"未知文件操作：{act}", True)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_process":
             act = args["action"]
             if act == "list":
                 r = vm.guest_processes()
             elif act == "kill":
-                r = vm.guest_kill(args["pid"], confirm=args.get("confirm", False))
+                pid = args.get("pid")
+                if pid is None:
+                    return _text("vm_process kill 需要 pid", True)
+                r = vm.guest_kill(pid, confirm=args.get("confirm", False))
             else:
                 return _text(f"未知进程操作：{act}", True)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_net":
             act = args["action"]
+            # mcp_tunnel_*：把客户机内 127.0.0.1 的 MCP 转发到虚拟网卡，供宿主机访问。
+            # 宿主机本地 serve 需 CLI（长期占用进程），MCP 工具只做客户机侧管理+探测。
+            if str(act).startswith("mcp_tunnel_"):
+                ov = {}
+                if args.get("target_port"):
+                    ov["target_port"] = args["target_port"]
+                if args.get("listen_port"):
+                    ov["listen_port"] = args["listen_port"]
+                try:
+                    tun = McpTunnel(vm, ov or None)
+                    sub = act[len("mcp_tunnel_"):]
+                    if sub == "status":
+                        r = tun.status()
+                    elif sub == "start":
+                        r = tun.start()
+                    elif sub == "stop":
+                        r = tun.stop()
+                    else:
+                        return _text(f"未知 mcp_tunnel 操作：{sub}", True)
+                except TunnelError as e:
+                    return _text(str(e), True)
+                return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
+            # x64dbg_bridge_*：客户机 x64dbg-mcp stdio→TCP 桥接器，宿主机直连 25132。
+            if str(act).startswith("x64dbg_bridge_"):
+                ov = {}
+                if args.get("bridge_port"):
+                    ov["bridge_port"] = args["bridge_port"]
+                try:
+                    bridge = X64dbgBridge(vm, ov or None)
+                    sub = act[len("x64dbg_bridge_"):]
+                    if sub == "status":
+                        r = bridge.status()
+                    elif sub == "start":
+                        r = bridge.start(force=True)
+                    elif sub == "stop":
+                        r = bridge.stop()
+                    else:
+                        return _text(f"未知 x64dbg_bridge 操作：{sub}", True)
+                except TunnelError as e:
+                    return _text(str(e), True)
+                return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
             if act.startswith("pf_") and not args.get("network"):
                 return _text("pf_list / pf_set / pf_del 需要 network（如 vmnet8）", True)
             if act == "pf_set" and not all(
@@ -1007,7 +1155,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                                            args["host_port"], confirm=args.get("confirm", False))
             else:
                 return _text(f"未知网络操作：{act}", True)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_variable":
             act = args["action"]
@@ -1019,15 +1167,20 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                                       confirm=args.get("confirm", False))
             else:
                 return _text(f"未知变量操作：{act}", True)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_device":
             r = vm.device_switch(args["name"], connect=(args["action"] == "connect"),
                                  confirm=args.get("confirm", False))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_batch":
-            r = vm.batch(args["commands"], timeout=args.get("timeout"),
+            cmds = args["commands"]
+            if not cmds:
+                return _text("vm_batch 的 commands 不能为空数组", True)
+            if any(not isinstance(c, str) or not c.strip() for c in cmds):
+                return _text("vm_batch 的 commands 每条都必须是非空字符串", True)
+            r = vm.batch(cmds, timeout=args.get("timeout"),
                          parallel=args.get("parallel", False),
                          stop_on_error=args.get("stop_on_error", False))
             body = json.dumps(r, ensure_ascii=False, indent=2)
@@ -1041,10 +1194,16 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                 body = json.dumps(slim, ensure_ascii=False, indent=2)
                 if len(body) > MAX_TEXT:
                     body = _clip(body)
-            return _text(body, not r["ok"])
+                    preclipped = True
+                else:
+                    preclipped = False
+            else:
+                preclipped = False
+            return _text(body, not r["ok"], preclipped=preclipped)
 
         if name == "vm_http":
             act = args.get("action", "status")
+            http_preclipped = False
             if act == "status":
                 h = vm.http_config(vm.cfg)
                 # token 是明文凭据，绝不回给 MCP 客户端；只告诉它是否已设置。
@@ -1058,20 +1217,31 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             elif act == "test":
                 script = args.get("script") or "'http-ok-' + $env:COMPUTERNAME"
                 code, out = vm.http_exec(script)
-                r = {"ok": code == 0, "exit_code": code, "output": out.strip()}
+                # 防御纵深：core.http_exec 出口已脱敏，但客户机脚本可能回显
+                # X-VMMCP-Token 请求头，这里再用 vm 的凭据集过滤一次，避免
+                # 将来 http_exec 被 mock/重构时明文 token 沿响应链泄露。
+                # 真实 VM 总有 _redact；测试里的轻量 FakeVM 可能没有，降级跳过。
+                _redact = getattr(vm, "_redact", None)
+                out = _redact(out.strip()) if _redact else out.strip()
+                # 用户可传任意 script，output 可能几十万字符。其他执行类工具都走
+                # _clip 受 mcp_max_text 约束，这里不能成为绕过上限的出口。
+                out = _clip(out)
+                r = {"ok": code == 0, "exit_code": code, "output": out}
+                http_preclipped = True
             else:
                 return _text(f"vm_http 未知 action：{act}", True)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok", True))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok", True),
+                         preclipped=http_preclipped)
 
         if name == "vm_relax_security":
             r = vm.relax_security(restore=args.get("restore", False))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_setup_debug":
             r = vm.setup_debug(relax=not args.get("no_relax", False),
                                install_http=not args.get("no_http", False),
                                install_agent=not args.get("no_agent", False))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_setup_tools":
             r = vm.setup_tools(action=args.get("action", "setup"),
@@ -1081,7 +1251,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                                no_trust=args.get("no_trust", False),
                                no_shortcuts=args.get("no_shortcuts", False),
                                no_verify=args.get("no_verify", False))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         # ---- 扩展后端（v3.0.0）----
         if name == "vm_capabilities":
@@ -1090,11 +1260,11 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
 
         if name == "vm_list":
             r = vm.vm_list(source=args.get("source", "all"))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_use":
             r = vm.vm_use(args["target"])
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_lifecycle":
             # 统一小写再判断：下游 vmware_ext 全部 .lower()，若这里大小写敏感，
@@ -1116,14 +1286,16 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                 if not args.get("dest_path"):
                     return _text("vm_lifecycle clone 需要 dest_path", True)
                 r = vm.vm_clone(args["dest_path"], args.get("clone_type", "full"),
-                                args.get("snapshot", ""), args.get("clone_name", ""))
+                                args.get("snapshot", ""), args.get("clone_name", ""),
+                                confirm=c)
             elif act == "create":
                 if not args.get("name") or not args.get("dir_path"):
                     return _text("vm_lifecycle create 需要 name 和 dir_path", True)
-                r = vm.vm_create(args["name"], args["dir_path"], args.get("guest_type") or "windows9-64")
+                r = vm.vm_create(args["name"], args["dir_path"],
+                                 args.get("guest_type") or "windows9-64", confirm=c)
             else:
-                r = vm.vm_upgrade()
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+                r = vm.vm_upgrade(confirm=c)
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_hardware":
             # 与 vmcore.hardware 一致地归一化大小写：避免 'QUERY' 被误判为写操作、
@@ -1143,9 +1315,10 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             # 曾留下 `kw = dict(args)` 的死代码，且新参数会被静默丢弃）。
             # group/action/confirm 是分派用字段，不下传给硬件实现。
             r = vm.hardware(group, act,
+                            confirm=c,
                             **{k: v for k, v in args.items()
                                if k not in ("group", "action", "confirm")})
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_tools_ext":
             act, c = str(args["action"]).strip().lower(), args.get("confirm", False)
@@ -1154,8 +1327,8 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                     {"ok": False, "preview": True, "would_do": f"vmcli Tools {act}",
                      "message": f"[预览] 将执行 VMware Tools {act}。确认请传 confirm=true。"},
                     ensure_ascii=False, indent=2), False)
-            r = vm.tools_action(act)
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            r = vm.tools_action(act, confirm=c)
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_template":
             act, c = str(args["action"]).strip().lower(), args.get("confirm", False)
@@ -1166,8 +1339,9 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                      "message": f"[预览] 将执行模板 {act}。确认请传 confirm=true。"},
                     ensure_ascii=False, indent=2), False)
             r = vm.template_action(act, template_path=args["template_path"],
-                                   name=args.get("name", ""), dest_path=args.get("dest_path", ""))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+                                   name=args.get("name", ""), dest_path=args.get("dest_path", ""),
+                                   confirm=c)
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         if name == "vm_rest":
             group = str(args["group"]).strip()
@@ -1185,6 +1359,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
             cpu = args.get("cpu", 0) or None
             mem = args.get("memory_mb", 0) or None
             r = vm.rest_action(group, act,
+                               confirm=c,
                                vm_id=args.get("vm_id", ""), name=args.get("name", ""),
                                state=args.get("state", ""), nic_type=args.get("type", "nat"),
                                index=args.get("index", 0), cpu=cpu,
@@ -1193,7 +1368,7 @@ def call_tool(vm: VM, name: str, args: dict) -> dict:
                                vmnet=args.get("vmnet", ""), protocol=args.get("protocol", "tcp"),
                                port=args.get("port", 0), guest_ip=args.get("guest_ip", ""),
                                guest_port=args.get("guest_port", 0))
-            return _text(json.dumps(r, ensure_ascii=False, indent=2), not r.get("ok"))
+            return _text(json.dumps(r, ensure_ascii=False, indent=2), _is_error(r))
 
         return _text(f"未知工具：{name}", True)
 
@@ -1215,8 +1390,24 @@ def handle(vm: VM, req: dict):
     if not isinstance(req, dict):
         return {"jsonrpc": "2.0", "id": None,
                 "error": {"code": -32600, "message": "请求必须是 JSON 对象"}}
+
+    def invalid(msg):
+        return {"jsonrpc": "2.0", "id": None,
+                "error": {"code": -32600, "message": msg}}
+
+    # JSON-RPC 2.0 §4：method 必须是字符串，jsonrpc 必须是 "2.0"，id 只能是
+    # 字符串/数字/null。旧实现把缺 method 的对象回成"不支持的方法：None"，
+    # 把 {"id": {}} 当正常请求——严格客户端会判定协议违规。
+    if req.get("jsonrpc", "2.0") != "2.0":
+        return invalid(f"jsonrpc 必须是 \"2.0\"，实际 {req.get('jsonrpc')!r}")
     method = req.get("method")
+    if not isinstance(method, str) or not method.strip():
+        return invalid(f"method 必须是非空字符串，实际 {method!r}")
     rid = req.get("id")
+    if "id" in req and rid is not None and (
+            isinstance(rid, bool) or not isinstance(rid, (str, int, float))
+            or (isinstance(rid, float) and not math.isfinite(rid))):
+        return invalid(f"id 必须是字符串/数字/null，实际 {type(rid).__name__}")
     raw_params = req.get("params")
 
     def ok(result):
@@ -1258,7 +1449,13 @@ def handle(vm: VM, req: dict):
 
     if method == "tools/call":
         name = params.get("name")
-        args = params.get("arguments") or {}
+        if not isinstance(name, str) or not name.strip():
+            return err(-32602, "tools/call 需要非空字符串 name")
+        args = params.get("arguments")
+        if args is None:
+            args = {}
+        # 不能写 `params.get("arguments") or {}`：空数组 [] 是假值，会被
+        # 悄悄换成 {} 并执行工具，调用方以为自己传了参数，实际全用默认值。
         if not isinstance(args, dict):
             return err(-32602, "arguments 必须是对象")
         return ok(call_tool(vm, name, args))

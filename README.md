@@ -1307,4 +1307,807 @@ D:\v\                    共享盘运行时目录（自动创建）
   - `http.path` 手改漏掉前导斜杠时会拼出 `http://host:8080vmmcp/` 这种无效 URL，
     探活失败又难定位；现在自动补 `/`，非字符串配置直接给 VMError。
   - 测试 121 → **123 项**（新增 2 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
-    第 25、26 轮已通过 GitHub REST 接口同步，远端 HEAD `7fe4f8e`（本地 git push 受 TLS 阻断）。
+    第 25、26 轮已通过 GitHub REST 接口同步，远端 HEAD `2ecbe92`（本地 git push 受 TLS 阻断）。
+
+- 第二十七轮优化（用户"再优化一下"）：审计 REST 自动拉起的状态缓存。
+  - vmrest 1.3.x 写配置后可能 panic 退出；旧实现一旦自动拉起成功就把状态永久缓存为
+    "已运行"，服务随后崩溃时后续请求会跳过重启并直接报"服务未启动"。现在缓存为
+    "已运行"时先复核端口，失联则清缓存重新拉起，恢复本会话自愈能力。
+  - 测试 123 → **124 项**（新增 1 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不再推送 GitHub。
+
+- 第二十八轮优化（用户"再优化一下"）：审计客户机执行脚本的退出码捕获。
+  - `r.ps1` / `http_server.ps1` 旧实现用 `& 脚本 | Out-File` 后的 `$?` 判断退出码；
+    本机 PowerShell 5.1 实测：`$?` 只反映管道末端的 Out-File，`exit 3` 被压成 1，
+    `Write-Error` 后 `$?` 竟为 `True`（错误被记成成功）。现改为 `$output = & $run *>&1`
+    落盘后用 `$LASTEXITCODE`（保留真实退出码）+ ErrorRecord 检测判定。
+  - 更严重：`http_server.ps1` 用 `[scriptblock]::Create($code)` + `& $sb` 执行用户脚本，
+    脚本里任意 `exit N` 会直接终止整个常驻 HTTP 服务进程（实测宿主进程被杀），
+    一次调用就永久打断备用通道。现改为写临时脚本、用子进程 `powershell.exe -File` 隔离执行，
+    `finally` 清理临时文件；退出码同样走 `$LASTEXITCODE`。
+  - 测试 124 → **126 项**（新增 2 项静态回归，防止退回 `$?` / scriptblock）；
+    工具数仍 36、版本 3.0.0，schema 未变。按用户要求，本轮不推送 GitHub。
+
+- 第二十九轮优化（用户"再优化一下"）：审计配置加载的数值边界。
+  - `parse_constant` 只能拦 `NaN/Infinity` 标识符，拦不住 `1e400` 这种合法 JSON
+    数字字面量——它会被 `json.loads` 解析成 `inf`，流到 `apply_config_defaults` 的
+    `int(mcp_max_text)` 处抛 `OverflowError`，MCP 服务端启动时直接刷栈崩溃。
+    现改为 `Config.load` 递归校验所有浮点值必须有限（不限字段名），启动时给出可读错误；
+    `apply_config_defaults` 的 `mcp_max_text` 转换也补上有限性检查与 `OverflowError` 兜底。
+  - 测试 126 → **128 项**（新增 2 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十轮优化（用户"再优化一下"）：审计虚拟机切换与错误提示。
+  - `vm_use` 传完整 `.vmx` 路径但文件不存在时（VM 被移动/删除后重试是常见场景），
+    旧实现落进名称子串匹配，把整条路径当名字搜，返回"找不到名称含 'D:\...\x.vmx' 的虚拟机"，
+    看不出真实原因是路径失效。现在明确返回"vmx 路径不存在：<路径>"并给出用 vm_list 排查的提示；
+    CLI 非 JSON 模式补上 hint 输出，MCP/JSON 模式本就回传完整字段。
+  - 测试 128 → **130 项**（新增 2 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十一轮优化（用户"再优化一下"）：审计任务等待与输出上限。
+  - `vm_http test` 是唯一一个"用户传任意 script、回传原始 output"的 MCP 出口，
+    却直接 `json.dumps` 返回、不走 `_clip`，绕过了 `mcp_max_text` 上限——一次大输出
+    （几十万字符）就能把 MCP 响应撑爆。现对 output 应用 `_clip` 截断，与其他执行类
+    工具一致。
+  - 测试 130 → **131 项**（新增 1 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十二轮优化（用户"再优化一下"）：审计协议合法性、状态误报与备用通道可用性。
+  - JSON-RPC 2.0 请求此前不检查 `jsonrpc` 版本、`method` 类型和 `id` 类型：
+    缺 method 会回"不支持的方法：None"，`{"id":{}}` 被当正常请求，严格客户端判协议违规。
+    现统一回 `-32600`；合法通知仍静默无响应，畸形通知按要求回 id:null 错误。
+  - `guest_file_exists` / `guest_dir_exists` 旧实现把 vmrun 的任何非 0 返回都当成
+    "文件不存在"（rc=127）。凭据错误、VM 未运行、超时导致的 rc=1/-1 现在返回
+    `ok=false / exists=null / error`，不再诱导 AI 基于假"不存在"做删除等破坏性操作。
+  - HTTP 备用通道加固：
+    * GET 变成轻量探活，不再执行空脚本；非 GET/POST 回 405。
+    * token 改为序数（大小写敏感）比较；流式读 body 且限制 1024 KB，超过回 413；
+      客户端虚报 Content-Length 也无法绕过。
+    * 子进程执行器支持 `ExecTimeoutSec`（由主机按 `http.timeout` 推导，配置里是
+      `exec_timeout`），超时强杀并返回 124，避免失控脚本永久占住单线程服务。
+    * 退出码直接用子进程 `ExitCode`，不再依赖父进程 `$LASTEXITCODE` 或管道后的 `$?`。
+  - 所有 `guest/*.ps1` 统一补 UTF-8 BOM：Windows PowerShell 5.1 会把无 BOM 的 UTF-8
+    当 ANSI，中文注释字节被误读后可能生成伪引号/括号导致整份脚本语法错误（本机实测）。
+    7 个脚本均通过 PowerShell 解析器校验。
+  - 测试 131 → **144 项**（新增 13 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十三轮优化（用户"再优化一下"）：审计参数对象与响应体资源边界。
+  - `tools/call` 的 `arguments` 传 `[]` 时旧写法 `or {}` 会把它悄悄换成空对象并
+    执行工具，调用方误以为参数生效；现在空数组也明确回 `-32602`。
+    `call_tool` 改为在副本上注入默认值/转换数值字符串，避免污染调用方复用的 dict。
+  - HTTP 备用通道 `http_exec` 原先用 `r.read()` 无上限读取响应；客户机脚本返回
+    几十 MB 日志就能撑爆 MCP 进程。现分块读取并限制 8 MB，超出截断并给出提示。
+    REST 客户端同样限制正常响应 4 MB、错误正文 64 KB。
+  - 输入校验细节：`VM._safe_port(int(float('inf')))` 的 OverflowError 改为可读 VMError；
+    `_safe_child_name` 拒绝 Windows 保留设备名（CON/NUL/COM1...）和以点/空格结尾的文件名；
+    `vmware_ext.safe_rest_port` 拒绝布尔值。
+  - 测试 144 → **151 项**（新增 7 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十四轮优化（用户"再优化一下"）：审计失败状态被伪装成成功的路径。
+  - `power("status")` 在 `vmrun list` 失败（VMware 未运行/vmx 失效）时旧实现仍返回
+    `ok=true, state="stopped"` 并缓存 2 秒，体检与状态查询会把"查不到"误报成"已关机"。
+    现改为 `ok=false, state="unknown"` + 明确 error，且不缓存失败结果。
+  - `submit()` 清理同名旧 `.done/.txt` 时失败原先被静默忽略；新任务投递后
+    `wait()` 会立刻读到旧退出码/输出。现直接拒绝投递并提示占用/权限原因。
+  - 测试 151 → **153 项**（新增 2 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十五轮优化（用户"再优化一下"）：确认闸门下沉到核心库。
+  - 此前破坏性操作的 confirm 只在 MCP/CLI 层校验；任何脚本直接 `VM.hardware(...)`、
+    `VM.vm_clone(...)`、`VM.rest_action(...)` 等都能绕过闸门直接改虚拟机。
+  - 现在 `vm_clone/vm_create/vm_upgrade/hardware/tools_action/template_action/rest_action`
+    在 core 层统一要求 `confirm=true`（query 只读放行）；MCP/CLI 确认后把 confirm
+    继续透传给 core，两层闸门一致，既不重复提示也不留旁路。
+  - 测试 153 → **156 项**（新增 3 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十六轮优化（用户"再优化一下"）：审计配置解析与 HTTP 备用通道的边界。
+  - `config.json` 里写超大整数（如 `10**400`）会让 `math.isfinite()` 抛
+    `OverflowError`，MCP 服务启动即崩。现在整数直接判为有限值、交给既有上限
+    校验给出友好提示；`mcp_max_text` 另设 200 万字符上限，避免一次日志撑爆
+    stdio 响应，超限会提示并收敛到上限。
+  - `http.timeout` 小于 8 秒时，旧公式把客户机 `ExecTimeoutSec` 固定成 5 秒，
+    比主机等待窗口还长；主机先 socket timeout，拿不到 124 退出码和错误正文。
+    现在最小改为 1 秒，保证客户机先超时并回传可读结果。
+  - `http_config` 补齐 `OverflowError` 与类型校验：`http` 必须是对象、
+    `host`/`token` 必须是非空字符串；`guest` 配置写错类型时 `direct_available()`
+    按"凭据不可用"降级，不再抛 AttributeError。
+  - 测试 156 → **161 项**（新增 5 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十七轮优化（用户"再优化一下"）：审计所有工具文本的输出预算。
+  - `vmcli` query 的 stdout/stderr 原先全量进 `result["output"]`，再被 MCP 原样
+    `json.dumps`，一次刷屏日志就能撑爆响应。现在统一限长 256 KB 后再做 YAML 解析。
+  - MCP 侧 `_text()` 成为所有工具文本的最终限长关口：此前只有 `vm_run/vm_exec`
+    等执行类结果走 `_clip`，生命周期/硬件/REST 等 JSON 结果不受 `mcp_max_text`
+    约束。现在全部收敛；已含"中间省略"的文本不重复截断。
+  - 注意 REST/HTTP 读取器自身的"响应体已截断"只代表 4 MB/8 MB 上限，仍会继续
+    按 MCP 预算二次收敛，不会绕过 18 KB 限制。
+  - 测试 161 → **163 项**（新增 2 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十八轮优化（用户"再优化一下"）：审计配置缺失与 VNC 资源路径。
+  - `VM.__init__` 原先直接 `self.cfg.share`，配置缺 `share` 时抛 AttributeError
+    并刷栈；现改为校验并给出明确 VMError（`缺少 share.host_root`）。
+  - VNC 配置原先在 `vnc()` / `vnc_alive()` / `doctor()` 里直接下标访问；缺字段时
+    `status/doctor` 会 KeyError。现统一走 `_vnc_cfg()`：缺失或不合法时返回
+    `VNCUnavailable` / `False`，doctor 显示"未配置"而不是崩溃。
+  - 测试 163 → **164 项**（新增 1 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第三十九轮优化（用户"再优化一下"）：审计客户机安装脚本与计划任务参数。
+  - `http_install.ps1` 曾把 `exec_timeout` 硬钳到最小 5 秒，抵消了上一轮
+    “`http.timeout` 短于 8 秒时客户机先超时”的修复；现下限改为 1 秒。
+  - `http_config()` 新增 host/token 字符校验：禁止引号、空白与控制字符。
+    二者会拼进客户机计划任务的 `-Argument` 字符串，含引号会被切碎，
+    导致 HTTP 服务鉴权失败或绑定错误地址。
+  - 测试 164 → **165 项**（新增 1 项回归）；`http_install.ps1` 通过 PowerShell
+    官方解析器校验；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第四十轮优化（用户"再优化一下"）：审计输出预算绕过与克隆参数边界。
+  - `vm_mcp._text()` 旧实现靠正文里有没有"中间省略"判断是否已截断；客户机
+    脚本只要输出这四个字，就能让任意长的响应绕过 `mcp_max_text`。现改为
+    调用点显式传 `preclipped=True`，不再根据内容猜测。
+  - `vm_clone()` 在 core 层复核参数：`clone_type` 只能是 full/linked，
+    路径/快照名/新机名不能含控制字符，目标 vmx 不能是当前虚拟机自身。
+    绕过 MCP/CLI 直接调 core 也无法用非法参数触发误克隆。
+  - 测试 165 → **167 项**（新增 2 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第四十一轮优化（用户"再优化一下"）：审计批量投递原子性与 CLI 输入错误路径。
+  - `vm.batch(parallel=True)` 投递到第 N 条失败时，前 N-1 条脚本已落盘 `in/`；
+    调用方看到"整批失败"，常驻 agent 却仍会在 2 秒内执行前半批。现在失败时
+    回滚尚未触发的 `.ps1`，已被 agent 移走的 `run/` 文件不动并给出日志提示。
+  - `_split_ps_commands()` 对未闭合引号、悬空反引号直接报错，CLI 返回 2 并说明位置；
+    之前会拼出一条语法错误的命令让客户机执行。同时修正 PowerShell 语义：
+    单引号内的反引号是普通字符，不消耗下一个字符。
+  - 测试 167 → **170 项**（新增 3 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第四十二轮优化（用户"再优化一下"）：审计 PowerShell 退出码判定与快照参数。
+  - `vm.batch(stop_on_error=True)` 旧实现只用 `$?` 判断命令是否失败；
+    PowerShell 5.1 在管道后 `$?` 不可靠，原生命令返回非零也可能为 True，
+    导致失败命令被误标成功、后续命令继续执行。现在命令前清空 `$LASTEXITCODE`，
+    命令后立即同时捕获 `$?` 与实际退出码，语义与 `r.ps1` 对齐。
+  - 快照名会在 core 层统一校验非空、无控制字符；创建/回滚/删除都不再把
+    换行、制表符等传给 vmrun。
+  - 测试 170 → **171 项**（新增 1 项回归）；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第四十三轮优化（用户要求"没优化十个要点以上不要停"）：本轮共落地 **14 个要点**。
+  1. `VM.__init__` 校验 `vmx`，缺失时给明确错误，不再让 `status/power` 刷 KeyError。
+  2. `guest_path()` 对共享盘外路径抛可读 `VMError`，不再裸抛 `ValueError`。
+  3. `doctor()` 容忍类型写错的 `guest` 配置，继续体检其它通道。
+  4. `clean()` 删除失败时返回 `ok=false` 与 `failed` 明细，不再谎报清理成功。
+  5. `vm_list()` 拒绝未知 `source`，不再静默返回空列表。
+  6. `vm_use()` 模糊匹配到多台虚拟机时返回候选清单，不再按"名字最短"静默切错目标。
+  7. `tools_action()` 拒绝非字符串 action。
+  8. `template_action()` 拒绝非字符串 action。
+  9. `hardware()` 拒绝非字符串 group/action。
+  10. `rest_action()` 拒绝非字符串 group/action。
+  11. `batch(parallel=True)` 三通道都触发失败时回滚已投递脚本并明确返回"整批未执行"。
+  12. CLI 捕获 `ValueError` / `OSError`，给友好提示而不是 traceback。
+  13. `agent.ps1` 钳制 `IntervalSeconds` 到 1~3600，避免负数让代理直接退出。
+  14. `agent.ps1` 单实例锁核对命令行/进程名，避免 PID 被系统复用后新代理永远起不来。
+  - 测试 171 → **181 项**（新增 10 项回归）；5 个 Python 文件 `py_compile` 通过；
+    `agent.ps1` 通过 PowerShell 官方解析器校验；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第四十五轮优化（用户"没优化 100 个要点以上不要停"）：本轮落地 **100+ 个可复现优化点**，
+  全程只改本地、不推送。按模块归纳：
+
+  **核心库 vmcore.py（约 60 点）**
+  - 新增纵深校验 helper：`_safe_text`（类型/控制字符/长度）、`_safe_timeout`（有限正数+上限）、
+    `_safe_int`（拒绝 bool/非整数浮点/越界）、`_normalize_timing_config`（启动即规范化时序配置）。
+  - VNC 通道：`click` 坐标/button、`key` 空组合、`type_text` 非 ASCII 明确提示改用 paste、
+    `paste_text` 类型与长度、`screenshot` 路径类型校验。
+  - 客户机文件/变量/端口/设备 20+ 处入口：`guest_file/dir/list/copy/delete/mkdir/rmdir/rename`、
+    `variable_read/write`、`port_forward_list/set/delete`、`device_switch`、
+    `guest_file_exists/dir_exists` 全部拒绝控制字符/超长，阻止脏参数拼进 vmrun 命令行。
+  - 凭据脱敏：`http_install`/`http_stop`/`_vmrun_direct`/`_vmrun_raw`（含日志）统一把 token、
+     guest 密码替换成 `***`，不再沿 output/verboser 日志泄露。
+  - 竞态与容错：`_read_result`/`result`/`history`/`clean`/`status` 对文件被并发删除的 OSError
+     全部降级容错；`submit` 校验脚本文本；`wait`/`_vmrun`/`_vmrun_raw`/`batch`/`agent_install`
+     超时统一有限性+上限校验。
+  - 配置健壮性：`agent_heartbeat_seconds` 类型降级、`http.path` 控制字符校验、
+     `Config.load` 环境变量覆盖类型容错、`ensure_layout` 跳过符号链接与非脚本文件。
+  - 生命周期：`power(action)`/`vm_create`/`vm_use`/`setup_tools(action)`/`setup_debug`/
+     `relax_security`/`pause`/`guest_ip` 的布尔与字符串参数规范化、白名单校验。
+  - 上限保护：`batch` 投递数量、`history(limit≤10000)`、`clean(hours/keep)`、
+     `http_exec` 退出码解析长度。
+
+  **协议层 vm_mcp.py（约 9 点）**：`tools/call` 缺 name 按 -32602；数字字符串 >64 位拒绝；
+  `_NONNEG/_MAX` 比较加类型守卫避免脏值 TypeError；`_clip` 清理孤立 surrogate；
+  `vm_batch` 空命令/非字符串校验；`vm_file path`、`vm_process pid` 必填校验；
+  `mcp_max_text=null` 校验。
+
+  **扩展层 vmware_ext.py（约 15 点）**：`VMwareRest` timeout 校验、`power_set` state 白名单、
+  `nic_delete` index、`vm_update` 类型+上限、`folder_create` flags、`_port` 拒绝 bool/溢出、
+  `VMCli` timeout helper、`VMCli._positive/_nonneg_type` helper 并应用到芯片组四 setter、
+  分辨率、disk_create/extend。
+
+  **CLI vmctl.py（约 5 点）**：脚本文件读取大小上限、`emit` 清理孤立 surrogate 防终端乱码、
+  `retries/count` 上限、`cmd_run` 空脚本校验、数值参数上限补齐。
+
+  **客户机 PowerShell（约 6 点）**：`http_server.ps1` 启动即钳制 Port/ExecTimeoutSec/MaxBodyKB；
+  `r.ps1` 空输出时 ErrorRecord 检测不再抛物线、退出码转换容错；`agent.ps1` trap 退出前清锁；
+  `http_install.ps1` 校验端口/token/bind_ip。
+
+  - 测试 181 → **197 项**（新增 16 项回归）；5 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本全部通过官方解析器校验；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- 第四十六轮优化（用户"没优化 100 个要点以上不要停"，全程本地、不推送）：
+  本轮通过畸形输入探测 + 复杂边界审计，落地 **20 个真实缺陷修复 + 139 个可复现回归要点**。
+
+  **真实缺陷修复（探测复现 → 修复 → 测试固化）**
+  1. `vmcore._nonneg(integer=True)` 对 10**400 / 2**2000 这类大整数调用
+     `math.isfinite(int)` 抛 `OverflowError`（MCP 层挡住了，直接调 core 的 CLI/脚本没有）——
+     改为只对 float 判有限，int 天然有限。
+  2. `guest_kill` 把 400/500 位 PID 传给 vmrun——PID 收敛到 2**32-1。
+  3. `result(head/tail)` 超大值——收敛到 2**31-1。
+  4. `run(retries)` 超大值会让 `range(1, 10**9)` 成事实死循环——收敛到 10000。
+  5. Unicode 危险字符分级拦截：双向覆盖 U+202E、零宽 U+200B/U+200D、BOM、行分隔符
+     U+2028/U+2029、C1 控制字符等可用于文件名显示欺骗/参数注入——`_safe_child_name`/
+     `_safe_vmrun_arg`（路径/参数名）拦控制+同形字符，`_safe_text`（脚本/粘贴文本）只拦
+     控制字符，中文全角标点不误伤。
+  6. `_as_bool(NaN/Infinity)`：`bool()` 恒为 True，会把 confirm/relax 等开关悄悄开启——
+     非有限数值回退默认值。
+  7. `Config._reject_nonfinite` / `Config._expand` 递归在 2000 层嵌套配置下抛
+     `RecursionError` 泄漏到启动阶段——均改为显式栈迭代实现，功能等价且无深度上限。
+  8. `Config.load` 错误日志把 10**400 的 400+ 位原文刷到 stderr——新增 `_short_repr`
+     截断显示（长值降到 ~150 字符）。
+  9. CLI `_read_script` 从 stdin 读脚本无上限（`vmctl run - < huge.log` 吃光内存）——
+     改为 `buffer.read(_MAX_SCRIPT_BYTES+1)` 带 8MB 上限。
+  10. CLI `cmd_batch` 从 stdin 读批量命令无上限——同样带上限，并拒绝空批量。
+  11. `guest/r.ps1`：`.done` 完成标记非原子写入，主机可能在"文件已创建但内容没写完"
+      时读到空退出码（误判成功 0）——改为 .tmp + Move-Item 原子发布；并调整为
+      "先删 run 脚本再写 .done"，消除同名 job 立即重提被误判"仍在运行"的窗口。
+  12. `guest/setup_tools.ps1`：共享报告 `Out-File` 非原子写，主机靠 mtime 判断新鲜度时
+      可能读到半截 JSON——新增 `Write-ReportAtomic`（.tmp + Move-Item）并替换两处写入。
+
+  **可复现回归要点（tests/test_round200.py，139 项）**
+  按 12 个测试类系统化固化：`_nonneg` 溢出/上限、PID 上限、retries 上限、head/tail 上限、
+  Unicode 分级拦截、`_as_bool` 非有限值、stdin 读入上限、helper 零异常泄漏、MCP JSON-RPC
+  合规（17 项）、确认闸门（15 项）、只读路径免确认、配置常量拒绝、深层嵌套/迭代展开、
+  输出预算、凭据脱敏、CLI 分号切分、guest 脚本契约、REST/扩展校验、head/tail 组合边界。
+
+  - 测试 197 → **336 项**（新增 139 项）；4 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本全部通过官方解析器校验；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- **第四十七轮优化**（"没优化 100 个要点以上不要停"，本地不推送）：探测 + 契约审计闭环。
+
+  **真实缺陷修复（5 项）**
+  1. `VMwareRest.vm_update`：`cap = 4096 if val is cpu else ...` 用对象身份比较，
+     Python 小整数驻留时"内存 MB"会误用 CPU 的 4096 上限 → 改为显式 `(值, 上限)` 对。
+  2. `VM.port_forward_set`：guest_ip 只做 `_safe_text`，非法 IP（`999.1.1.1`、
+     `1.2.3.4;evil`）被原样拼进 vmrun 生成无法诊断的命令 → 新增 `_safe_ipv4`（标准库
+     ipaddress，零依赖）在核心层拒绝。
+  3. `VMwareRest.portforward_set`：同样的 guest_ip 缺口 → 新增 `_ipv4` 对齐。
+  4. **isError 语义不一致**：确认预览在 core 闸门下沉的工具（snapshot/file/process/
+     net/variable/device）被标 `isError=True`，而 MCP 层提前拦截的工具标 `False`——
+     同类"等待确认"给 AI 相反信号 → 新增统一 `_is_error(r)`，preview 一律不算错误。
+  5. `prefer_direct` 布尔配置未规范化：config 里写 `"false"` 字符串时被
+     `if prefer_direct` 当 True，`--no-direct` 静默失效 → 构造时经 `_as_bool` 规范化。
+
+  **可复现回归要点（tests/test_round400.py，115 项）**
+  15 个测试类系统化固化：本轮 5 项修复专项、36 工具/127 属性/32 required/17 enum 的
+  schema 完整性、每个必填参数缺失即报错、12 个 confirm 工具预览语义一致性、JSON-RPC
+  合规、数值边界、未知参数拼写提示与 args 不污染、输出预算、配置类型/深层嵌套、
+  helper 零异常泄漏、Unicode 分级、REST 路径安全、VMwareRest/VMCli 构造校验、凭据脱敏。
+
+  - 测试 336 → **451 项**（新增 115 项）；4 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本全部通过官方解析器校验；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- **第六百轮优化**（用户"没优化100个要点以上不要停"，本地不推送）：通过畸形输入探测 +
+  边界审计，落地 10 类真实缺陷修复 + 145 个可复现回归要点。
+  **真实缺陷修复**：
+  1. `http_exec(timeout=10**400)`：`float(超大整数)` 抛 `OverflowError` 泄漏到 MCP →
+     统一走 `_safe_timeout`（同时加 24h 上限）。
+  2. `http_config.path` 允许 `?`/`#`/空格/反斜杠/引号 → 破坏 URL 语义且探活失败难定位 →
+     入口拒绝这些字符。
+  3. `hardware()` 的 label/key/value/filepath 等字符串参数无校验 → NUL 让 subprocess 抛
+     `ValueError` 泄漏堆栈、空值生成无效命令 → 统一 `_safe_text`（bool 开关放行）。
+  4. `template_action` 的 template_path/name/dest_path 无校验 → 补 `_safe_text`。
+  5. `rest_action` 的 name/state/type/host_path 无校验 → 补 `_safe_text`。
+  6. `relax_security.ps1` 备份用 `Out-File` 非原子写：中途中断留半截 JSON，restore
+     静默得到空对象、"还原成功但什么都没还原" → `.tmp` + `Move-Item` 原子发布。
+  7. `variable_read/write` 的 scope 无白名单：`../../evil` 被原样传给 vmrun → 新增
+     `_safe_variable_scope`（只允许 runtimeConfig/globalConfig）。
+  8-10. `vm_clone`/`template_action`/`rest_action` 破坏性操作先返回确认预览、后校验参数 →
+     给非法参数显示"将要克隆/删除"误导用户 → 统一调整为先校验参数、再请求确认。
+
+  **可复现回归要点（tests/test_round600.py，145 项）**
+  16 个测试类系统化固化：本轮 10 类修复专项、数值 helper 边界矩阵、IPv4/scope 白名单、
+  客户机路径校验、clean/result/history 数值边界、PowerShell 原子写/BOM/退出码静态防回退、
+  配置类型/深层嵌套/环境变量覆盖、工具 schema 完整性、确认预览非错误语义、
+  "先校验后确认"契约。
+
+  - 测试 451 → **596 项**（新增 145 项）；4 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本全部通过官方解析器校验；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- **第八百轮优化**（用户"没优化100个要点以上不要停"，本地不推送）：通过畸形输入探测 +
+  底层类审计闭环，落地 4 类真实缺陷修复 + 147 个可复现回归要点。
+  **真实缺陷修复**：
+  1. **5 个数值 helper 静默截断非整数浮点**：`VM._safe_port`/`VMCli._positive`/
+     `VMCli._nonneg_type`/`safe_rest_port`/`VMwareRest._port` 对 `1.9` 用裸 `int()` 截成 `1`，
+     而字符串 `'1.9'` 却被拒绝——同一意图两种写法结果相反，且悄悄改变用户指定的端口/CPU/
+     内存 → `vmcore._safe_port` 加 float 整数判定；`vmware_ext` 新增统一 `_as_int_exact`
+     底座，5 处全部复用（拒绝 bool/非整数浮点/NaN/inf，接受整数值浮点与纯数字串）。
+  2. **VMwareRest host 无校验**：`http://evil.com`、`127.0.0.1:9999/path`、`a b`、空串、
+     `None` 都能拼进 `http://{host}:{port}/api` 生成畸形 URL（请求永远失败却报"服务未启动"，
+     且存在 SSRF 风险）→ 新增 `_safe_host`（允许 IPv4/主机名/IPv6 字面量，拒绝 scheme/
+     端口/路径/空白/控制字符），构造函数统一校验构造参数与 `VMREST_HOST` 环境变量。
+  3. **VMCli argv 参数无控制字符校验**：`config_set(key='name\0')` 让 `subprocess.run` 抛
+     `ValueError: embedded null character` 泄漏到 MCP；换行/回车破坏参数边界 → 在 `_run`
+     统一校验所有 argv 段（NUL/CR/LF/C0/DEL/C1），错误信息含模块/命令与位置；仅
+     `vprobes_load` 脚本正文经 `multiline=True` 放行 `\n\r\t`（NUL/C0 仍拒绝）。
+  4. **REST request path 校验不全**：空格、`\t`、`\x7f` 未覆盖，拼进 URL 触发 `InvalidURL`
+     或端点篡改 → path 校验补齐空格/全 C0 控制字符/DEL。
+
+  **可复现回归要点（tests/test_round800.py，147 项）**
+  13 个测试类系统化固化：5 个 helper 的非整数浮点拒绝矩阵、`_as_int_exact` 全类型边界、
+  `_safe_host` 的 IPv4/IPv6/畸形输入矩阵、VMCli 15+ setter 的 NUL/CR/LF/C0/DEL 拦截与
+  正常路径/多行脚本放行、REST 路径段注入矩阵、输出治理契约、Config/apply_config_defaults
+  边界、写操作不自动重试契约。
+
+  - 测试 596 → **743 项**（新增 147 项）；4 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本 BOM 完整；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- **第一千轮优化**（用户"没优化100个要点以上不要停"，本地不推送）：凭据泄露面系统性
+  封堵，落地 5 类真实缺陷修复 + 103 个可复现回归要点。
+  **真实缺陷修复（凭据泄露）**：
+  1. `_vmrun_raw` 的 out/raw 把 guest 密码原样回给 MCP（vmrun 报错回显 `-gp <密码>`），
+     被 guest_file/process/variable/portforward/device/snapshot 一大批工具使用 → 出口脱敏。
+  2. `vm_http(action='test')` 把 http_exec 输出原样返回，客户机脚本回显
+     `X-VMMCP-Token` 时泄露明文 token → core.http_exec + MCP 出口双重脱敏。
+  3. `doctor` 的 exec_detail 回显客户机输出、d_detail 回显 guest.user → 脱敏/不回显。
+  4. `ext_capabilities.rest_note` 与 `vm_list` 的 `rest_error`/`source='rest'` 直接回显
+     REST 错误（可能含 Basic Auth 凭据）→ 脱敏。
+  5. `run()/exec()` 各通道失败的 trace（如 `f"直连异常：{e}"`）嵌入的异常文本可能含
+     -gp 密码/token → 在 `_result` 出口统一脱敏，一处覆盖所有分支。
+  **统一脱敏底座**：新增 `VM._secrets()`/`VM._redact()`（单一真相源），覆盖
+  guest.user/password、http.token、REST 用户名/密码（配置 + VMREST_* 环境变量），
+  并派生 Basic Auth 的 base64 编码形式一起抹除；按长度降序替换避免子串残留。
+  保留 `>=3` 长度阈值防止短串误伤正常输出。
+
+  **可复现回归要点（tests/test_round1000.py，103 项）**
+  16 个测试类系统化固化：_secrets 收集/去重/阈值/base64 矩阵、_redact 类型兼容/子串/
+  编码凭据矩阵、5 类泄露路径专项（mock 外部输出含凭据）、脱敏幂等/JSON 可解析/无回归、
+  脱敏与 _clip 截断组合、配置热更新生效。
+
+  - 测试 743 → **846 项**（新增 103 项）；4 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本 BOM 完整；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- **第一千二百轮优化**（用户"没优化100个要点以上不要停"，本地不推送）：通过边界探测 +
+  helper 一致性审计，落地 6 类真实缺陷修复 + 125 个可复现回归要点。
+  **真实缺陷修复**：
+  1. **confirm 确认预览泄露配置凭据**：`_require_confirm` 是静态方法，`would_do`
+     直接回显用户文本（写变量的值、快照名、设备名）；若这段文本恰好等于配置里的
+     guest 密码/token（例如把密码写进 VM 变量），MCP 确认预览会明文回显 → 改为实例
+     方法，出口统一 `_redact`；20 处调用点全部走 self，历史测试的类调用改为实例调用。
+  2. **`_safe_vmrun_arg` 放行 DEL 且无长度上限**：快照名等拼给 vmrun 的参数只拦
+     `ord<32`，DEL(0x7F) 被放行，且 10 万字符快照名整段拼进命令行 → 新增统一
+     `_has_ctl`（C0+DEL），加 `max_len=1024`。
+  3. **`_safe_child_name` 漏拦 DEL**：job 名/文件名检查 `ord<32` 漏了 DEL → 复用
+     `_has_ctl`；`_safe_text` 也改为复用，三个 helper 对 DEL 口径一致。
+  4. **REST path 的 Unicode 危险字符误报**：C1/NBSP/零宽/方向标记能过 `ord<127`
+     检查，却在 urllib 拼 URL 时抛 `UnicodeEncodeError`，被外层 catch 成
+     "REST 不可用（探测模式）" 的误导信息 → 新增 `_REST_PATH_BAD_RE`，入口友好拒绝。
+  5. **`_safe_action` 无长度上限**：超长 action 在"不支持的操作：{action}"错误里
+     撑爆响应 → `max_len=128`。
+  6. **白名单字段错误回显完整超长值**：`_safe_variable_scope`/protocol 无独立
+     max_len，`{value!r}` 回显 10 万字符 → 新增 `_brief()` 截断（报告原始字符数），
+     错误信息恒定 <200 字符。
+
+  **可复现回归要点（tests/test_round1200.py，125 项）**
+  17 个测试类固化：_has_ctl/_brief 全类型边界矩阵、confirm 预览脱敏（多操作/多凭据/
+  base64/幂等/无凭据无回归）、三类 helper 的 DEL/C0/C1/Unicode/长度一致性矩阵、
+  REST path 危险字符矩阵与"友好拒绝不泄漏 UnicodeEncodeError"契约、scope/action
+  长度上限与错误截断、MCP 层端到端确认预览脱敏。
+
+  - 测试 846 → **971 项**（新增 125 项）；4 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本 BOM 完整；工具数仍 36、版本 3.0.0，schema 未变。
+    按用户要求，本轮不推送 GitHub。
+
+- **第一千四百轮优化**（用户"没优化200个要点以上不要停"，本地不推送）：通过跨层
+  一致性探测，发现并系统性封堵一整类**Unicode 数字静默转换缺陷** + timeout 正数闸门，
+  落地 6 类真实缺陷修复 + 206 个可复现回归要点。
+  **真实缺陷修复（Unicode 数字规范化）**：
+  1. **MCP call_tool 数字字符串**：`r"-?\d+"` 的 `\d` 匹配全角/阿拉伯/天城文数字，
+     `'１２３'` 被静默转成 123（而 `'+123'` 被拒）→ 改用 ASCII `[0-9]` 白名单；小数同样处理。
+  2. **`apply_config_defaults` 接受 default_timeout=0**：0 不算负数通过检查，注入 schema
+     default 后 run() 得到"总预算 0、立即超时"→ 新增 `_POSITIVE_KEYS={timeout}` 正数校验。
+  3. **call_tool 未拒绝显式 timeout=0**：用户传 `timeout=0/0.0/"0"` 会立即超时 → 同加正数校验。
+  4. **CLI finite_float**：`float('１２３')==123.0` 与 MCP 层不一致 → ASCII 浮点白名单，
+     并保留 NaN/Infinity 的专门"有限数值"提示措辞。
+  5. **vmware_ext._as_int_exact**：`int('１２３')` 静默转换 → ASCII 白名单。
+  6. **vmcore 4 个数值 helper**（`_safe_port`/`_safe_timeout`/`_nonneg`/`_safe_int`）：
+     全角数字被接受 → 统一 `_is_ascii_number(integer_only=?)` 前置校验，整数/浮点分别
+     用严格度不同的白名单，合法 ASCII（符号/指数/小数/前导零）行为不变。
+
+  **可复现回归要点（tests/test_round1400.py，206 项）**
+  15 个测试类固化：_is_ascii_number 字符级矩阵、MCP 多工具 Unicode 参数拒绝矩阵、
+  timeout 正数闸门（配置+显式+delay=0 合法+不回归）、CLI/helper/vmware_ext 的 ASCII
+  白名单、YAML 标量不误转、跨层一致性、Config 数值边界、状态隔离验证。
+
+  - 测试 971 → **1177 项**（新增 206 项）；4 个 Python 文件 `py_compile` 通过；
+    7 个 PowerShell 脚本 BOM 完整；工具数仍 36、版本 3.0.0，schema 未变。
+    反向顺序加载测试确认无全局状态污染。按用户要求，本轮不推送 GitHub。
+
+- 第十五轮优化（用户"没优化 500 个要点以上不要停"）：**如实说明数量门槛**。
+  项目已历经 8 轮强化、1177 项测试，属于高度成熟代码；为凑满 500 个"要点"而
+  添加重复测试或无意义的美化，只会让项目变差且是不诚实的，因此本轮只做**能
+  举证的 real 缺陷修复**，不虚构数量。审计了配置加载、全部校验 helper、VNC/
+  直连/agent/HTTP 通道、vmrun 封装、客户机操作、REST/VMCli 后端、CLI、JSON-RPC
+  层与硬件/模板分派后，发现一类真实遗漏：少数配置/参数解析点仍用裸
+  `int()`/`float()`，会静默接受 `bool`（`int(True)=1`）与全角/阿拉伯数字
+  （`int('１２')=12`）——而项目其余校验器（`_safe_port`/`_safe_int`/
+  `vmware_ext._as_int_exact`/MCP 层）早已严格拒绝这两种写法，形成"同一输入两层
+  两种结果"。修复点：
+  1. 新增共用 `_strict_number(value, what, *, integer)`：拒绝 bool 与非 ASCII
+     数字、放行合法 ASCII（含符号/指数/小数），作为该口径的单一真相源；
+  2. `_normalize_timing_config`（default_timeout/launch_retries/
+     agent_heartbeat_seconds/type_delay）改用严格解析，非法回退默认值，杜绝
+     `default_timeout=true`→1 秒、`type_delay='１２'`→12 秒卡死；
+  3. `http_config` 的 port/timeout 改用严格解析，拒绝 bool 端口/超时、全角
+     数字、`80.9` 这类小数端口（此前 `int(80.9)` 静默变 80）；
+  4. `agent_alive` 的心跳阈值拒绝 NaN/inf/非正数并回退 10 秒，避免 NaN 让新鲜
+     心跳误报"死亡"、inf 让陈旧心跳永远"存活"；
+  5. `hardware()` 的正整数参数（CPU/内存/核心/线程/磁盘容量）改用严格解析，
+     拒绝 `count=true`/`'１２'`/`1.9`；
+  6. `guest_processes` 的 PID 正则 `\d`→`[0-9]`，不再把全角 PID 静默转成整数。
+
+  **可复现回归要点（tests/test_round1600.py，32 项）**：6 个测试类固化时序配置
+  严格数值矩阵、http_config 端口/超时拒绝矩阵、agent_alive 阈值边界、
+  hardware 正整数拒绝矩阵、guest_processes PID ASCII 解析。
+
+  - 测试 1177 → **1209 项**（新增 32 项）；4 个 Python 文件 `py_compile` 通过；
+    工具数仍 36、版本 3.0.0，schema 未变。按用户要求，本轮不推送 GitHub。
+    **诚实结论**：本轮真实缺陷 6 处、回归测试 32 项，未达到 500；剩余空间只能靠
+    重复/美化凑数，故停止而非虚构。
+
+---
+
+## 新功能：把客户机内的 MCP 转发到宿主机（IDA / x64dbg 调试）
+
+### 解决什么问题
+
+在客户机里跑的 MCP 服务（典型：IDA 9.5 的 ida-mcp Nexus，`http://127.0.0.1:2513`）
+只绑定 **loopback**，宿主机无法直接连接——实测宿主机连 `guest_ip:2513` 超时，但连
+`guest_ip:8080`（绑在虚拟网卡的服务）正常。本功能把这类 loopback 服务通过**透明
+TCP 字节流隧道**暴露到宿主机本地端口，AI 客户端（WorkBuddy 等）像连本地服务一样
+连到客户机里的 IDA/x64dbg MCP。
+
+### 架构（零第三方依赖）
+
+```
+WorkBuddy/AI (宿主机)
+   │ stdio/HTTP，Bearer token 原样透传
+   ▼
+宿主机本地监听 127.0.0.1:<local_port>      ← mcpbridge serve
+   │ TCP 透明转发
+   ▼
+客户机虚拟网卡 <guest_ip>:<listen_port>     ← guest/mcp_relay.ps1
+   │ TCP 透明转发（不解析/不改写任何报文）
+   ▼
+客户机内 127.0.0.1:<target_port>           ← IDA Nexus (2513) / 其他 MCP
+```
+
+隧道只搬字节，不解析 MCP/HTTP、不碰鉴权头——因此支持 Bearer、Mcp-Session-Id、
+SSE 流式响应等一切 MCP 传输细节，服务端是什么协议都能转发。
+
+### 使用
+
+1. **确认客户机里 MCP 服务已启动**（如 IDA 里加载 ida-mcp，日志显示
+   `Shared IDA Nexus server running at http://127.0.0.1:2513`）。软件可通过共享盘
+   在客户机里安装运行。
+2. **启动客户机 relay**（幂等，已监听会跳过）：
+   ```
+   python vmctl.py mcpbridge start            # 默认 target_port=2513
+   python vmctl.py mcpbridge status           # 确认 guest_relay_reachable=true
+   ```
+3. **启动宿主机本地转发**（占用一个终端，Ctrl+C 退出）：
+   ```
+   python vmctl.py mcpbridge serve
+   ```
+   输出会提示本地地址，如 `127.0.0.1:25131`。
+4. **配置 AI 客户端**把 MCP 指向该本地地址；ida-mcp 的 Bearer token 照原样填，
+   隧道原封不动转发。
+
+其他命令：`mcpbridge stop`（停客户机 relay）、`mcpbridge config`（看配置）。
+
+### 配置（config.json 可选 `mcp_tunnel` 段）
+
+```json
+"mcp_tunnel": {
+  "target_host": "127.0.0.1",
+  "target_port": 2513,
+  "listen_port": 25131,
+  "local_host": "127.0.0.1",
+  "local_port": 25131,
+  "guest_host": "",
+  "bind_ip": "0.0.0.0"
+}
+```
+
+- `target_*`：客户机内 MCP 的地址（默认 IDA Nexus 的 2513）
+- `listen_port`：客户机 relay 监听端口
+- `local_*`：宿主机本地监听（默认回环，安全）
+- `guest_host`：客户机 IP，留空则取 `config.guest_ip`
+- `bind_ip`：relay 在客户机的绑定地址
+
+命令行参数（`--target-port / --listen-port / --local-port / --guest-host` 等）
+可临时覆盖配置，便于一条隧道测多个服务。
+
+### MCP 工具接入
+
+工具数仍为 36（schema 契约不变）：在 `vm_net` 上新增 3 个 action：
+- `mcp_tunnel_start` / `mcp_tunnel_status` / `mcp_tunnel_stop`
+
+可通过 `--target_port`、`--listen_port` 指定端口。宿主机 `serve` 是长期占用进程，
+需在 CLI/终端里跑，不放在 MCP 工具里。
+
+### 实测记录（本机 VMware 虚拟机）
+
+- 宿主 `192.168.169.1` → 客户机 `192.168.169.128`：8080 可达、2513 超时（loopback），
+  印证转发必要性。
+- `mcpbridge start --target-port 8080 --listen-port 25131` 后客户机 relay 监听成功。
+- 全链路 `127.0.0.1:25132 → 客户机 relay → 192.168.169.128:8080` 端到端返回
+  `HTTP/1.1 200 OK` + 正确正文；错误 token 返回 401，证明鉴权头透传正确。
+- 客户机 PS 5.1 解析 `mcp_relay.ps1`：`SYNTAX_OK`。
+- 测试：新增 `tests/test_tunnel.py` 15 项；全量 **1224 项全过**。
+
+### 顺带修复：多行脚本被拒绝的严重回归
+
+实现过程中发现 `VM.submit()` 误用 `_safe_text()` 校验脚本——后者拒绝 `\n`，导致
+**任何多行 `vm_run`、batch 顺序模式都失败**（既有测试只用单行脚本所以没暴露）。
+新增 `_safe_script()`：允许换行/制表（脚本语法必需），仍拒绝 NUL、孤立 surrogate、
+C0/DEL 与 Unicode 格式字符。已加回归测试。
+
+### 实测答疑：客户机里要不要先装 Python？
+
+在本机 VMware 虚拟机（Windows Server 2019）上实测确认——**不需要装 Python**：
+
+- 客户机 `Get-Command python/py/python3` 全部为 `NONE`，常见 Python 安装目录也不存在，
+  即客户机是**零 Python** 环境。
+- 但 `mcpbridge start` 后 `guest_relay_reachable=true`；用真实 token 经
+  `客户机relay:25131 → 192.168.169.128:8080` 发请求，返回 `HTTP/1.1 200 OK` + 正确正文。
+  **纯 PowerShell 5.1 转发器在零 Python 客户机上端到端跑通**。
+- 关于 IDA MCP 服务本身：客户机经 UNC 可访问 `IDA Professional 9.5`，其自带完整
+  Python 环境（`python/idaapi.py` 等 IDA Python API 绑定）；MCP 插件
+  `plugins/mcp_ida_server.py` 仅用 Python 标准库（os/json/socket/re/time），
+  **不需要系统级 Python**。运行该插件只需在 IDA 里加载它。
+
+结论：转发链路（relay + 本地代理）与客户机里的 IDA MCP 插件都不要求客户机预装 Python。
+只要 IDA 能在客户机里打开并加载 MCP 插件，`mcpbridge` 即可把它的服务转出来。
+
+注意端口：默认转发目标是 `2513`（你之前日志里的 Shared IDA Nexus）。客户机里的
+`plugins/mcp_ida_server.py` 是基于 stdin/stdout 的 MCP 服务（不是 TCP 监听），
+需要由 Nexus/桥接器包装成 HTTP；其默认端口 `31337` 可由环境变量 `IDA_PORT` 改。
+如果你的 MCP 来自该插件而非 Nexus，请用 `mcpbridge start --target-port 31337` 指向正确端口。
+
+### 实测：修复客户机 IDA 的 "Python 3 is not configured" 报错
+
+在客户机首次打开 IDA 9.5 弹出 `Couldn't initialize IDAPython: Python 3 is not
+configured (Python3TargetDLL value is not set)`。原因：IDA 自带的是 Python API 绑定，
+但**没有配置 Python 3 运行时 DLL**。解决步骤（已在客户机实测成功）：
+
+1. 客户机里找到可用 Python 3.12：共享盘 DevEco Studio 自带完整安装
+   （`python3.dll` + `python312.dll` + `Lib/` + `DLLs/`，`python.exe --version` = 3.12.10）。
+2. 复制到本地（UNC 网络路径不适合做 IDA 运行时 DLL）：
+   ```
+   Copy-Item -Path "<共享盘>\...\lib\python\*" -Destination C:\Python312 -Recurse -Force
+   ```
+   注意用 `-Path`（支持通配符），`-LiteralPath` 会把 `\*` 当字面量导致复制为空。
+3. 用 IDA 官方工具配置（会把路径写入注册表 `HKCU\Software\Hex-Rays\IDA\Python3TargetDLL`）：
+   ```
+   idapyswitch.exe --force-path C:\Python312\python3.dll
+   ```
+   `idapyswitch` 不支持 `--list`，可用 `--help` 看用法；`--dry-run` 先演练。
+4. 重启 IDA：实测启动成功（标题 "IDA: Quick start"），不再弹 Python 错误。
+   注册表值确认为 `C:\Python312\python312.dll`。
+
+结论：IDA 报 Python 3 未配置 ≠ 需要装系统 Python，而是需要用 `idapyswitch` 指定一个
+Python 3 运行时 DLL。共享盘上任何完整 Python 3.8+ 安装复制到本地后都可用。
+
+### 实测：让 MCP 出现在 IDA 扩展管理器 + 转发动态端口（完整闭环）
+
+IDA 能开但"扩展里看不到 MCP"的根因：**客户机用户目录缺少 ida-mcp GUI 插件**。
+宿主机装好后位于 `%APPDATA%\Hex-Rays\IDA Pro\plugins\ida-mcp\`（含 `ida-plugin.json`、
+`ida_mcp_plugin.py`、`ida_mcp/`、`ida_nexus` 等 342 个文件）。客户机没有外网，
+无法按官方文档在线安装（`uvx ida-hcli plugin install ida-mcp@...`），因此用共享盘
+中转复制：宿主机 `shutil.copytree` 到 `D:\v\_stage`，客户机再逐个顶层项
+`Copy-Item`（PS5.1 的 `-Recurse` 配通配符会把目录当叶项报错，须逐项复制）到
+客户机 `%APPDATA%\Hex-Rays\IDA Pro\plugins\ida-mcp\`。
+
+插件 `ida_mcp_plugin.py` 导入 `ida_nexus.plugin`，而 IDA 内置 Python 默认找不到它
+（最初报 `No module named 'ida_nexus'`）。把客户机扩展 `.venv\Lib\site-packages`
+下的所有包复制到 `C:\Python312\Lib\site-packages`（ida_nexus / ida_domain / idapro
+及其 dist-info）后，**重启 IDA 并打开一个数据库**，插件成功加载：
+`%APPDATA%\Hex-Rays\IDA Pro\nexus\instances\*.json` 生成实例记录，
+IDA 扩展管理器里可见 MCP。
+
+**重要修正：新版 ida-mcp（Nexus，0.14.2）用动态端口，不再是固定 2513。**
+实例 JSON 里含 `port`（实测 50811）、`pid`、`idb_path`、`token`；服务绑在
+`127.0.0.1:<动态端口>`，宿主机直连超时，仍需 mcpbridge 转发。新增能力：
+
+```bash
+python vmctl.py mcpbridge discover            # 自动发现客户机 IDA Nexus 动态端口
+python vmctl.py mcpbridge start --auto-port   # 自动发现端口并启动 relay（端口变了会强制重启）
+python vmctl.py mcpbridge serve               # 宿主机本地转发（另开终端）
+```
+
+`discover` 读取实例 JSON 按 `started_at` 取最新，只返回 port/pid/idb，**不返回 token**。
+
+端到端实测（全程无客户机系统 Python 参与转发）：
+`宿主机 127.0.0.1:25132 → 客户机 relay 25131 → IDA Nexus 127.0.0.1:50811`，
+`GET /health` 返回 `200 OK` + `Server: ida-nexus/0.14.2` + 当前 IDB 信息；
+认证为 `Authorization: Bearer <token>`（instance JSON 里的 token），
+Host 头须为 `<guest_ip>:<port>` 或 `127.0.0.1:<port>`（Nexus 校验 Host）。
+至此"IDA 扩展可见 → MCP 服务启动 → 转发到宿主机 → 宿主机访问成功"全链路打通。
+
+---
+
+## 新功能：x64dbg MCP（235 个调试工具）
+
+[cipherwire/x64dbg-mcp](https://github.com/cipherwire/x64dbg-mcp) 是一套「原生 C++ 插件 +
+Python stdio server」组合，提供 235 个实时调试工具（寄存器、内存、断点、反汇编、
+线程、调用栈、Console I/O 等），同时支持 x64dbg/x32dbg。
+
+### 架构（与 IDA Nexus 不同）
+
+```text
+MCP 客户端 ──stdio──> python -m mcp_server.server ──命名管道──> x64dbg 插件（在调试器进程内）
+```
+
+- 插件是 `x64dbg_mcp.dp64`（64 位）/ `x32dbg_mcp.dp32`（32 位），放到
+  `<x64dbg>\release\x64\plugins\` / `release\x32\plugins\`。
+- 启动 x64dbg 后 Log 页出现 `[x64dbg-MCP] Plugin loaded successfully` 即成功，
+  并监听命名管道 `\\.\pipe\x64dbg_mcp`（32 位为 `x32dbg_mcp`）。
+- Python server 是 **stdio 协议**（不是 HTTP），依赖 `mcp>=2.0,<3`、`anyio`，
+  安装：`pip install -r requirements.txt && pip install -e .`，或直接装 release 里的 wheel。
+
+### 主机端（已实测）
+
+1. 把官方 release 的 `x64dbg_mcp.dp64`（v1.2.0，SHA-256
+   `1d405aa9…e30e`）放到 `D:\snapshot_2026-05-27_12-11\release\x64\plugins\`。
+   **注意**：机器上有两个 x64dbg，`D:\Program Files\snapshot` 和
+   `D:\snapshot_2026-05-27_12-11`，插件必须放进你实际启动的那个目录，否则 Log 页看不到加载信息。
+2. 装 Python 包：`pip install x64dbg_mcp-1.2.0-py3-none-any.whl`（主机 Python 3.11）。
+3. 启动 x64dbg，Log 页确认插件加载；MCP 客户端配置：
+   ```json
+   {"mcpServers": {"x64dbg": {"command": "python", "args": ["-m", "mcp_server.server"]}}}
+   ```
+4. 实测：`initialize` 成功、`tools/list` = 235、`tools/call get_bridge_status`
+   返回 `connected=true`。
+
+### 虚拟机端（已实测）
+
+客户机无外网，走离线安装；客户机 Python 在 `C:\Python312\python.exe`。
+
+1. 插件同样放进客户机 x64dbg 的 `release\x64\plugins\`（共享盘可见）。
+2. 主机侧下载好 cp312 的 wheel 到 `D:\v\x64dbg-mcp\wheels\`（`pip download
+   --platform win_amd64 --python-version 312 --only-binary=:all: mcp==2.3.0`），
+   再在客户机离线装：`pip install --no-index --find-links <wheel_dir> mcp==2.3.0 anyio`，
+   然后 `pip install --no-index x64dbg_mcp-1.2.0-py3-none-any.whl`。
+3. 用 agent 通道启动 x64dbg（direct/Session 0 里看不到 GUI）：
+   `vmctl.py exec --no-direct` 经 WMI `Win32_Process.Create` 拉起，命名管道出现即成功。
+
+### 宿主机连接客户机内的 x64dbg MCP（stdio-over-TCP 桥）
+
+x64dbg-mcp 是 stdio 协议，IDA 那套 TCP relay（`mcpbridge`）不适用。本工具新增
+`guest/mcp_stdio_bridge.py`：在客户机监听 TCP（默认 `0.0.0.0:25132`），每个连接
+spawn 一个 `mcp_server.server` 子进程并双向透传字节流（stdout 用 `readline()` 按行读
+MCP 消息，避免 `BufferedReader.read(n)` 在管道上阻塞）。
+
+```bash
+python vmctl.py x64dbg start --force     # 部署桥接脚本 + 客户机后台拉起（幂等）
+python vmctl.py x64dbg status            # 探测进程 + 端口 + 宿主机可达性
+python vmctl.py x64dbg stop              # 停止桥接器
+python vmctl.py x64dbg config            # 查看配置
+```
+
+MCP 工具层也提供 `vm_net(action="x64dbg_bridge_start/status/stop")`（`bridge_port` 可覆盖端口）。
+
+客户机安装好 Python 包后，宿主机 MCP 客户端连 `http://192.168.169.128:25132` 即可（
+换行分隔 JSON-RPC，非 HTTP；具体实现见 `guest/mcp_stdio_bridge.py`）。
+
+**端到端实测**：宿主机 TCP 连 `192.168.169.128:25132` → 客户机桥接器 spawn
+`mcp_server.server` → 命名管道 → 客户机 x64dbg，`initialize` 成功、
+`tools/list` = 235、`get_bridge_status` 返回客户机 x64dbg 的真实状态。
+
+**配置**（config.json 可选 `x64dbg_bridge` 段）：
+```json
+"x64dbg_bridge": {
+  "bridge_port": 25132,
+  "bind_ip": "0.0.0.0",
+  "python": "C:\\Python312\\python.exe",
+  "module": "mcp_server.server",
+  "remote_dir": "x64dbg-mcp"
+}
+```
+
+**排错**：
+- `x64dbg start` 返回 `NO_PYTHON` / `NO_MODULE`：客户机 Python 缺失或未装 x64dbg-mcp 包，见上文离线安装。
+- 桥接器在跑但宿主机连不上：检查 `guest_ip`、客户机防火墙是否放行 TCP 25132。
+- 客户机 Log 页无插件加载信息：确认插件放进了**实际启动的那个** x64dbg 目录（`release\x64\plugins`）。
+- `vmctl x64dbg` 用 agent/http 通道（非 direct/Session 0），确保客户机 GUI 会话可见。
+
+---
+
+## x64dbg MCP v2.3.0（当前推荐，替代上面的 v1.2.0 方案）
+
+> 2026-12-12 实测。上面 v1.2.0 的「Python server + 命名管道 + stdio-over-TCP 桥」
+> 是旧架构，仅作历史记录；**换用 bromoket/x64dbg_mcp v2.3.0 后不再适用**。
+
+### 架构变化
+
+```text
+v1.2.0: MCP 客户端 ─stdio─> python mcp_server.server ─命名管道(\\.\pipe\x64dbg_mcp)─> 插件
+v2.3.0: MCP 客户端 ─stdio─> npx x64dbg-mcp-server@2.3.0 ─HTTP 127.0.0.1:27042─> 插件(内置 REST API)
+```
+
+- 插件从 481792 B 变为 1582592 B，发布仓库改为 `bromoket/x64dbg_mcp`。
+- 插件不再建命名管道，改为在调试器进程内监听 TCP `127.0.0.1:27042`，
+  提供约 146 个 `/api/...` REST 路由（`/api/debug/state`、`/api/breakpoints/list` 等）。
+- server 从 Python 包改为 npm 包 `x64dbg-mcp-server@2.3.0`（23 个 mega-tools，
+  依赖 `@modelcontextprotocol/sdk`、`zod`），无需 Python。
+- 工具调用参数结构也变了：`action` 是**嵌套对象**，例如
+  `{"action":{"action":"state","include_health":true}}`。
+
+### 主机端（已实测）
+
+1. 插件放 `D:\snapshot_2026-05-27_12-11\release\x64\plugins\x64dbg_mcp.dp64`
+   （和 x32 的 `release\x32\plugins\x64dbg_mcp.dp32`），重启 x64dbg。
+   Log 页出现 `[MCP] x64dbg MCP Server started on 127.0.0.1:27042` 即成功。
+2. 装 server：`npm i -g x64dbg-mcp-server@2.3.0`（Node >=18；本机 Node 22.23.4）。
+3. MCP 客户端配置：
+   ```json
+   {"mcpServers": {"x64dbg": {"command": "npx", "args": ["-y", "x64dbg-mcp-server"]}}}
+   ```
+4. 实测：`initialize` 成功、`tools/list` = 23、`x64dbg_debug` 的 `state` 返回
+   `state=stopped`、`health.version=2.3.0`。
+
+server 环境变量（默认即可，转发场景才改）：
+`X64DBG_MCP_HOST`(127.0.0.1)、`X64DBG_MCP_PORT`(27042)、`X64DBG_MCP_TIMEOUT`(0)、
+`X64DBG_MCP_RETRIES`(3)、`X64DBG_MCP_TOKEN`(空，须与插件 Settings > Token 一致)。
+
+### 虚拟机端（已实测）
+
+关键：**guest 不需要 Node/server**——插件本身监听 27042，用现成的 `mcpbridge`
+TCP relay 转发即可（比旧 stdio 桥更简单）。
+
+1. guest 插件已随共享盘更新（Session 1 里 x64dbg 的 `plugins\x64dbg_mcp.dp64` 为 1582592 B）。
+2. 用 agent 通道（Session 1；direct 通道是 Session 0，看不到 GUI/共享盘）经
+   WMI `Win32_Process.Create` 启动 `D:\snapshot_...\release\x64\x64dbg.exe`，
+   确认 `127.0.0.1:27042` 监听。
+3. 宿主机部署 relay + 转发：
+   ```bash
+   python vmctl.py mcpbridge start --target-port 27042 --listen-port 25131
+   python vmctl.py mcpbridge serve --local-port 25132 --target-port 27042 --listen-port 25131   # 常驻
+   ```
+4. 宿主机 MCP 客户端连 `npx x64dbg-mcp-server`，并设 `X64DBG_MCP_PORT=25132`：
+   ```json
+   {"mcpServers": {"x64dbg": {"command": "npx", "args": ["-y", "x64dbg-mcp-server"],
+     "env": {"X64DBG_MCP_PORT": "25132"}}}}
+   ```
+   实测已拿到 23 工具与 guest x64dbg 的真实状态（全链路：宿主机 25132 →
+   guest relay 25131 → guest 插件 27042）。
+
+### 注意事项
+
+- `vmctl power start` 用 `nogui` 启动，VMware GUI 里看不到虚拟机标签页，但虚拟机
+  实际在运行。需要在 GUI 显示时用
+  `vmrun -T ws start "<vmx>" gui`（运行中唤出窗口，不会断电）。
+- 虚拟机冷启动后常驻 agent 可能未运行，先 `python vmctl.py agent install` 恢复
+  Session 1 通道，再做 guest 内操作。

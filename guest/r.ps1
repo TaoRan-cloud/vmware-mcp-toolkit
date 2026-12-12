@@ -1,4 +1,4 @@
-# r.ps1 — 客户机侧任务执行器（一次性扫描）
+﻿# r.ps1 — 客户机侧任务执行器（一次性扫描）
 # 由 r.cmd 调用，也被 agent.ps1 循环调用。
 # 目录约定（全部在共享盘上，主机可读写）：
 #   <Root>\in\    主机投递的 *.ps1 任务
@@ -43,8 +43,19 @@ foreach ($job in $jobs) {
 
     $code = 0
     try {
-        & $run *>&1 | Out-File -LiteralPath $log -Append -Encoding utf8
-        if (-not $?) { $code = 1 }
+        # 退出码必须用 $LASTEXITCODE：管道后 $? 只反映 Out-File 是否成功，
+        # 会把脚本里 exit N / throw / Write-Error 统统误判成 0。
+        # 先捕获到变量再落盘，最后按 ErrorRecord / LASTEXITCODE 判定真实退出码。
+        $global:LASTEXITCODE = $null
+        $output = & $run *>&1
+        $output | Out-File -LiteralPath $log -Append -Encoding utf8
+        if ($null -ne $global:LASTEXITCODE) {
+            try { $code = [int]$global:LASTEXITCODE } catch { $code = 1 }
+        } elseif ($null -ne $output -and @($output | Where-Object {
+            $_ -is [System.Management.Automation.ErrorRecord] }).Count -gt 0) {
+            # 脚本无输出时 $output 为 $null，直接进管道会报"参数不能为 null"。
+            $code = 1
+        }
     } catch {
         ("ERROR: " + $_.Exception.Message) |
             Out-File -LiteralPath $log -Append -Encoding utf8
@@ -54,9 +65,24 @@ foreach ($job in $jobs) {
     "=== exit: $code | end: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ===" |
         Out-File -LiteralPath $log -Append -Encoding utf8
 
-    # 先写完成标记，主机看到 .done 才读 .txt
-    "$code" | Out-File -LiteralPath $done -Encoding utf8
+    # 先清理 run\ 里的脚本，再发布 .done：
+    # 主机 submit() 会检查 run/<job>.ps1 是否存在来判断"任务仍在运行"。
+    # 若先写 .done 主机就立即返回，此时同名 job 重新提交会被误判为"仍在运行"。
     Remove-Item -LiteralPath $run -Force -ErrorAction SilentlyContinue
+
+    # 原子发布完成标记：主机 _read_result 见到 .done 就立刻读退出码。
+    # 直接 Out-File 到 .done 会让它在"文件已创建但内容还没写完"的窗口被读到，
+    # 空内容按 0 解析 → 把正在写的任务误判成"成功退出 0"。
+    # 先写同目录 .tmp 再 Move-Item 覆盖，主机读到的 .done 必是完整内容。
+    $doneTmp = $done + '.tmp'
+    try {
+        "$code" | Out-File -LiteralPath $doneTmp -Encoding utf8
+        Move-Item -LiteralPath $doneTmp -Destination $done -Force -ErrorAction Stop
+    } catch {
+        # 原子发布失败时退回直接写，至少让任务完成（主机读空按 0，好过永远等不到）
+        Remove-Item -LiteralPath $doneTmp -Force -ErrorAction SilentlyContinue
+        "$code" | Out-File -LiteralPath $done -Encoding utf8
+    }
 }
 
 # 记录"最近一次执行"，仅作参考。

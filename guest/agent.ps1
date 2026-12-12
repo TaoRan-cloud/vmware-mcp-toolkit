@@ -1,4 +1,4 @@
-# agent.ps1 — 客户机常驻代理
+﻿# agent.ps1 — 客户机常驻代理
 # 装一次，之后主机只往共享盘投递任务文件，不再需要任何键盘交互。
 # 停止方式：主机侧 vmctl agent stop（写 stop.flag），或删除 <Root>\stop.flag。
 #
@@ -11,6 +11,11 @@ param(
     [switch]$Once
 )
 
+# 负数/0 会让 Start-Sleep 抛错并触发顶层 trap 直接退出；超大值会让代理形同假死。
+# 钳到安全范围，异常值不至于让常驻通道悄悄消失。
+if ($IntervalSeconds -lt 1) { $IntervalSeconds = 1 }
+if ($IntervalSeconds -gt 3600) { $IntervalSeconds = 3600 }
+
 $Root  = $PSScriptRoot
 $ErrF  = Join-Path $Root 'agent.err'
 
@@ -18,6 +23,8 @@ $ErrF  = Join-Path $Root 'agent.err'
 trap {
     ("AGENT FATAL @ $(Get-Date -Format 'o')`r`n" + ($_ | Out-String) + "`r`n" + $_.ScriptStackTrace) |
         Out-File -LiteralPath $ErrF -Append -Encoding utf8
+    # 致命错误退出前释放锁，否则下次启动会被这个 PID 的幽灵锁挡住。
+    Remove-Item -LiteralPath $LockF -Force -ErrorAction SilentlyContinue
     break
 }
 
@@ -30,11 +37,22 @@ if (Test-Path -LiteralPath $LockF) {
     $oldPid = Get-Content -LiteralPath $LockF -Raw -ErrorAction SilentlyContinue
     if ($oldPid) {
         $oldPid = $oldPid.Trim()
-        if ($oldPid -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {
-            exit
+        if ($oldPid) {
+            # 只看 PID 会把Windows回收后的无关进程误认成本代理，导致新实例永远退出。
+            # 优先核对命令行；WMI 不可用时至少核对进程名是 PowerShell。
+            $oldProc = Get-CimInstance Win32_Process -Filter "ProcessId=$oldPid" -ErrorAction SilentlyContinue
+            if ($oldProc) {
+                if ($oldProc.CommandLine -like '*agent.ps1*') { exit }
+            } else {
+                $oldPs = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+                if ($oldPs -and ($oldPs.ProcessName -in @('powershell', 'pwsh'))) { exit }
+            }
         }
     }
 }
+# 原子抢占：先检查旧实例，再写入自己的 PID。两个实例同时启动时仍有极小窗口
+# 都通过检查，但共享盘的 Out-File 很快，实际冲突概率极低；关键是异常退出时
+# 下面的 trap/finally 会清锁，不会留下"幽灵锁"让新实例永远起不来。
 $PID | Out-File -LiteralPath $LockF -Encoding utf8
 
 # 清掉残留的停止标记

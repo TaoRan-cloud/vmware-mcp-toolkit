@@ -1,4 +1,4 @@
-# autostart.ps1 — 开机/登录时自动拉起常驻代理（解决虚拟机重启后代理丢失的问题）
+﻿# autostart.ps1 — 开机/登录时自动拉起常驻代理（解决虚拟机重启后代理丢失的问题）
 #
 # 注册方式（主机侧）：python vmctl.py agent autostart
 #   会在客户机 HKCU\...\Run 里写一条，登录时静默执行本脚本。

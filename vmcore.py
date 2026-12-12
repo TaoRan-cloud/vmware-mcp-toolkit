@@ -45,12 +45,100 @@ warnings.filterwarnings("ignore", message="TripleDES.*")
 HERE = Path(__file__).resolve().parent
 DEFAULT_CONFIG = HERE / "config.json"
 GUEST_SRC = HERE / "guest"
+# HTTP 备用通道的响应上限：客户机脚本可以回传任意文本，直接 r.read() 会把
+# 几十 MB 日志一次性装进 MCP 进程内存；截断后仍保留前面的关键输出。
+MAX_HTTP_RESPONSE = 8 * 1024 * 1024
 
 VMRUN = Path(r"C:\Program Files\VMware\VMware Workstation\vmrun.exe")
 _VMRUN_DIRS = (
     r"C:\Program Files\VMware\VMware Workstation",
     r"C:\Program Files (x86)\VMware\VMware Workstation",
 )
+
+# 危险 Unicode 字符：控制/格式字符（Cc/Cf）与常见同形字符。
+# 这些字符在文件名/命令参数里会造成两类真实风险：
+#   1) 显示欺骗：U+202E（RIGHT-TO-LEFT OVERRIDE）让文件名在资源管理器里显示成
+#      看起来无害的名字，诱导用户确认破坏性操作；
+#   2) 解析/注入：U+2028/U+2029 是行分隔符，PowerShell/日志按行切分时会把一段参数
+#      拆成多行；全角斜杠可伪装路径绕过朴素的字符串判断。
+# 用正则一次性扫描（C 实现），对长脚本也是 O(n) 且不拖慢启动。
+# 分两级：控制/格式字符在任何场景都危险（脚本、粘贴文本、路径都拒绝）；
+# 同形字符（全角斜杠/不换行空格）只在路径/文件名/参数名场景危险——
+# paste_text/script 明确支持中文，中文正文里出现全角标点是合法的，不能误伤。
+_UNICODE_CTRL_RE = re.compile(
+    "["
+    "\u0080-\u009f"          # C1 控制字符（ord 128~159，旧检查 ord<32 漏掉）
+    "\u00ad"                 # 软连字符
+    "\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2"
+    "\u180e"                 # 蒙古文元音分隔符
+    "\u200b-\u200f"          # 零宽空格/连接符/方向标记
+    "\u2028-\u202e"          # 行/段分隔符、LRE/RLE/PDF/LRO/RLO
+    "\u2060-\u2064\u2066-\u206f"  # 不可见运算符、方向隔离
+    "\ufeff"                 # BOM / 零宽不换行空格
+    "\ufff9-\ufffb"          # 对象替换符
+    "]"
+)
+# 同形字符：仅在路径/文件名/参数名场景拒绝（中文正文里合法，不能一刀切）
+_UNICODE_CONFUSABLE_RE = re.compile("[\u00a0\uff0f\uff3c]")  # NBSP、全角斜杠
+# 路径/文件名/参数名专用：控制 + 同形一起拦
+_UNICODE_DANGER_RE = re.compile(_UNICODE_CTRL_RE.pattern + "|" + _UNICODE_CONFUSABLE_RE.pattern)
+
+
+def _is_ascii_number(value, integer_only: bool = False) -> bool:
+    """字符串是否为纯 ASCII 十进制写法（含符号；浮点另可含小数点/指数）。
+
+    int('１２３')、float('١٢') 会成功把全角/阿拉伯数字转成普通数字，
+    与 MCP/CLI 层的 ASCII-only 校验不一致。数值 helper 在调用 int/float 前
+    用它挡住非 ASCII 写法，避免同一输入在不同层得到不同结果。
+    """
+    if not isinstance(value, str):
+        return True  # 非字符串交给原来的类型分支处理
+    pattern = (r"[+-]?[0-9]+" if integer_only else
+               r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+    return bool(re.fullmatch(pattern, value.strip()))
+
+
+def _strict_number(value, what: str, *, integer: bool = False):
+    """严格数值解析：拒绝 bool 与非 ASCII 数字写法。
+
+    裸 int()/float() 有两个静默陷阱：
+      1) int(True)==1 / float(True)==1.0 —— 手改配置写 true 会被当成数值 1；
+      2) int('１２')==12 / float('١٢')==12.0 —— 全角/阿拉伯数字被无声转换。
+    项目其余校验器（_safe_port/_safe_int/vmware_ext._as_int_exact/MCP 层）
+    都已经拒绝这两种写法，配置解析若漏掉就会出现"同一输入两层两种结果"。
+    本 helper 收敛这一口径：合法则返回 int/float，否则抛 ValueError。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{what} 不能是布尔值：{value!r}")
+    if not _is_ascii_number(value, integer_only=integer):
+        raise ValueError(f"{what} 必须是 ASCII {'整数' if integer else '数字'}：{value!r}")
+    if integer:
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f"{what} 必须是整数，不能是小数：{value!r}")
+        return int(value)
+    return float(value)
+
+
+def _has_ctl(text: str) -> bool:
+    """是否含 C0 控制字符或 DEL(0x7F)：所有拼命令行/路径/文件名的参数统一拦这一层。
+
+    历史坑：各 helper 有的只判 ord<32、有的还判 ==127，导致 DEL 在快照名/
+    job 名里被放行、在普通文本里却被拒。控制字符会破坏下游按行解析、参数
+    边界与显示，统一由这一函数判定，避免再次出现"同字符两种结局"。
+    """
+    return any(ord(c) < 32 or ord(c) == 127 for c in text)
+
+
+def _brief(value, limit: int = 120) -> str:
+    """安全截断用户输入用于错误信息回显，避免超长值撑爆 MCP 响应/日志。
+
+    白名单类字段（scope/protocol 等）没有独立 max_len，畸形输入可能长达十万
+    字符；直接用 {value!r} 会把整段塞进错误文本。这里保留头部并标注省略。
+    """
+    r = repr(value)
+    # 报告原始值的字符数（repr 会因引号多算 2），让"共 N 字符"与用户输入一致。
+    n = len(value) if isinstance(value, str) else len(r)
+    return r if len(r) <= limit else r[:limit] + f"...(共 {n} 字符)"
 
 
 def find_vmrun() -> Path:
@@ -86,6 +174,10 @@ def _as_bool(v, default: bool = True) -> bool:
     if isinstance(v, bool):
         return v
     if v is None or v == "":
+        return default
+    if isinstance(v, float) and not math.isfinite(v):
+        # NaN/Infinity 的 bool() 恒为 True：手改配置或脚本误传时，
+        # relax/confirm/connect 这类开关会被悄悄"开启"，回退默认值更安全。
         return default
     if isinstance(v, (int, float)):
         return bool(v)
@@ -124,11 +216,36 @@ class Config(dict):
             def sub(m):
                 return os.environ.get(m.group(1), m.group(0))
             return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", sub, v)
-        if isinstance(v, dict):
-            return {k: Config._expand(x) for k, x in v.items()}
-        if isinstance(v, list):
-            return [Config._expand(x) for x in v]
-        return v
+        # 用迭代后序遍历代替递归：深层嵌套配置（实测 2000 层）曾抛
+        # RecursionError，且 expand 在 reject_nonfinite 之后调用，必须先稳住。
+        if not isinstance(v, (dict, list)):
+            return v
+        root = [] if isinstance(v, list) else {}
+        stack = [(v, root, None)]  # (源节点, 目标容器, list 索引或 dict 键)
+        while stack:
+            src, dst, key = stack.pop()
+            items = enumerate(src) if isinstance(src, list) else src.items()
+            for k, val in items:
+                if isinstance(val, (dict, list)):
+                    child = [] if isinstance(val, list) else {}
+                    if isinstance(dst, list):
+                        dst.append(child)
+                    else:
+                        dst[k] = child
+                    stack.append((val, child, None))
+                elif isinstance(val, str):
+                    expanded = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
+                                      lambda m: os.environ.get(m.group(1), m.group(0)), val)
+                    if isinstance(dst, list):
+                        dst.append(expanded)
+                    else:
+                        dst[k] = expanded
+                else:
+                    if isinstance(dst, list):
+                        dst.append(val)
+                    else:
+                        dst[k] = val
+        return root
 
     @staticmethod
     def _reject_json_constant(value):
@@ -140,6 +257,28 @@ class Config(dict):
         raise ValueError(f"非法 JSON 常量：{value}")
 
     @classmethod
+    def _reject_nonfinite(cls, value, where="配置"):
+        """迭代拒绝浮点非有限值（1e400 等数字字面量解析出的 inf）。
+
+        parse_constant 只拦 NaN/Infinity 这类标识符，拦不住 1e400 这种合法
+        数字字面量——json.loads 会把它解析成 inf。inf 流到下游会在
+        apply_config_defaults 的 int(mcp_max_text) 处抛 OverflowError 让服务端
+        启动崩溃，或让 wait 的预算失效。在加载入口统一拦掉，且不依赖字段名。
+
+        用显式栈而非递归：深层嵌套配置（实测 2000 层）曾让递归版抛
+        RecursionError 泄漏到 CLI/MCP 启动阶段，堆栈里只有一串 _reject_nonfinite。
+        """
+        stack = [(value, where)]
+        while stack:
+            cur, path = stack.pop()
+            if isinstance(cur, float) and not math.isfinite(cur):
+                raise ValueError(f"{path}含非有限数值：{cur!r}")
+            if isinstance(cur, dict):
+                stack.extend((v, f"{path}.{k}") for k, v in cur.items())
+            elif isinstance(cur, list):
+                stack.extend((v, f"{path}[{i}]") for i, v in enumerate(cur))
+
+    @classmethod
     def load(cls, path=None):
         p = Path(path) if path else DEFAULT_CONFIG
         if not p.is_file():
@@ -147,6 +286,9 @@ class Config(dict):
         try:
             raw = json.loads(p.read_text(encoding="utf-8-sig"),
                              parse_constant=cls._reject_json_constant)
+            # parse_constant 拦不住 1e400 这类数字字面量（会被解析成 inf），
+            # 递归再拦一次，避免 inf 流到下游让服务端启动崩溃。
+            cls._reject_nonfinite(raw)
         except (OSError, UnicodeError, ValueError) as e:
             # 手改 config.json 写错语法是常见事；CLI/MCP 启动阶段不该刷 traceback。
             raise VMError(f"配置文件读取/解析失败：{p}（{type(e).__name__}: {e}）") from e
@@ -169,9 +311,15 @@ class Config(dict):
                 continue
             node = raw
             for part in path_parts[:-1]:
-                if not isinstance(node.get(part), dict):
-                    node[part] = {}
-                node = node[part]
+                # 配置里 guest/vnc 被写成字符串时，node.get(part) 返回的不是 dict，
+                # 先前在字符串上 .get 会抛 AttributeError；统一重置为对象。
+                if not isinstance(node, dict) or not isinstance(node.get(part), dict):
+                    if isinstance(node, dict):
+                        node[part] = {}
+                    else:
+                        break
+                if isinstance(node, dict):
+                    node = node[part]
             node[path_parts[-1]] = val
 
         return cls(raw)
@@ -196,7 +344,18 @@ class VM:
         self.cfg = cfg or Config.load()
         self.verbose = verbose
         self._vnc = None
-        self.share = self.cfg.share
+        # 直接 self.cfg.share 在配置缺字段时抛 AttributeError，CLI 会刷栈；
+        # 共享盘是任务通道的地基，缺了就给明确 VMError，让启动阶段即可诊断。
+        share = self.cfg.get("share")
+        if not isinstance(share, dict) or not isinstance(share.get("host_root"), str) \
+                or not share["host_root"].strip():
+            raise VMError("配置错误：缺少 share.host_root（共享盘根目录），"
+                          "请检查 config.json 或 config.example.json")
+        self.share = share
+        vmx = self.cfg.get("vmx")
+        if not isinstance(vmx, str) or not vmx.strip():
+            raise VMError("配置错误：缺少 vmx（目标虚拟机路径），"
+                          "请检查 config.json 或先用 vm_use 指定")
         self.host_root = Path(self.share["host_root"])
         self.in_dir = self.host_root / "in"
         self.run_dir = self.host_root / "run"
@@ -205,8 +364,45 @@ class VM:
         # power("status") 的 vmrun list 单次约 260~300ms。AI 调试常连续调
         # status/doctor，各自跑一次很浪费。缓存 2 秒内的结果；电源变更操作主动失效。
         self._power_cache: tuple[float, dict] | None = None
+        # 数值配置在启动时统一规范化：手改 config.json 写错类型（如
+        # default_timeout='fast'、launch_retries=-1）不该在使用时才抛栈。
+        self._normalize_timing_config()
         # guest 脚本发布缓存：src.name -> (mtime_ns, size, 发布后大小)
         self._published: dict[str, tuple[int, int, int]] = {}
+
+    def _normalize_timing_config(self) -> None:
+        """把数值型配置收敛到安全范围；非法值回退默认并记录一次。
+        覆盖 default_timeout / launch_retries / agent_heartbeat_seconds / type_delay。"""
+        defaults = {
+            "default_timeout": (120.0, 1.0, 86400.0),
+            "launch_retries": (3, 0, 100),
+            "agent_heartbeat_seconds": (10.0, 1.0, 3600.0),
+            "type_delay": (0.012, 0.0, 10.0),
+        }
+        for key, (default, lo, hi) in defaults.items():
+            if key not in self.cfg:
+                continue
+            raw = self.cfg[key]
+            try:
+                # 用严格解析：bool/全角数字此前会被 float() 静默接受
+                # （float(True)=1.0、float('１２')=12.0），让 default_timeout=true
+                # 变成 1 秒超时、type_delay='１２' 变成 12 秒/字符卡死。
+                val = _strict_number(raw, key)
+            except (TypeError, ValueError, OverflowError):
+                val = default
+            if not math.isfinite(val) or not lo <= val <= hi:
+                val = default
+            # 重试次数保持整数语义；其余保持浮点。
+            self.cfg[key] = int(val) if key == "launch_retries" else val
+
+        # 布尔配置同样要规范化。用户手改 config.json 时容易写成字符串
+        # "false"/"no"，而下游 `if prefer_direct` 会把非空字符串当 True，
+        # 让 --no-direct / prefer_direct=false 静默失效、错误启用直连通道。
+        # 用统一的 _as_bool 解析，未知字符串回退该字段的默认值。
+        bool_defaults = {"prefer_direct": True}
+        for key, default in bool_defaults.items():
+            if key in self.cfg:
+                self.cfg[key] = _as_bool(self.cfg[key], default)
 
     # ---------------- 日志 ----------------
     def log(self, *a):
@@ -225,7 +421,11 @@ class VM:
             raise VMError(f"缺少 guest 脚本目录：{GUEST_SRC}")
 
         for src in GUEST_SRC.iterdir():
-            if not src.is_file():
+            if not src.is_file() or src.is_symlink():
+                # 符号链接可能指向 guest 目录外的敏感文件；只发布真实文件。
+                continue
+            if src.suffix.lower() not in (".ps1", ".cmd"):
+                # 只发布客户机需要的脚本类型，跳过 .tmp/.bak/编辑器临时文件。
                 continue
             dst = self.host_root / src.name
             try:
@@ -273,11 +473,59 @@ class VM:
         n = name.strip()
         if n in (".", "..") or any(c in n for c in ('/', '\\', ':', '\x00')):
             raise VMError(f"{what} 不能包含路径分隔符、盘符或 '..'：{name!r}")
-        if any(ord(c) < 32 for c in n):
+        if _has_ctl(n):
             raise VMError(f"{what} 不能包含控制字符：{name!r}")
+        # Unicode 双向控制符/零宽字符/同形分隔符：可用于文件名显示欺骗、
+        # 绕过路径判断或破坏下游按行解析。统一拦下。
+        bad = _UNICODE_DANGER_RE.search(n)
+        if bad:
+            raise VMError(f"{what} 不能包含 Unicode 控制/同形字符"
+                          f"（U+{ord(bad.group()):04X}）：{name!r}")
         if Path(n).name != n or Path(n).is_absolute():
             raise VMError(f"{what} 必须是单个文件名，不能是路径：{name!r}")
+        # Windows 保留设备名（CON/NUL/COM1...）无法作为真实文件名；直接调用
+        # 会失败或写到诡异位置。末尾的点/空格也会被系统静默去掉，可能造成同名覆盖。
+        stem = n.split(".", 1)[0].upper()
+        reserved = {"CON", "PRN", "AUX", "NUL"} | {
+            f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+        if stem in reserved or n != n.rstrip(". "):
+            raise VMError(f"{what} 使用了 Windows 保留文件名或以点/空格结尾：{name!r}")
         return n
+
+    @staticmethod
+    def _safe_vmrun_arg(value: str, what: str, max_len: int = 1024) -> str:
+        """校验拼给 vmrun 的文字参数（快照名等）：非空、无控制字符、长度有界。
+
+        旧实现只判 ord<32（漏 DEL）且无长度上限——10 万字符的快照名会整段
+        拼进命令行，可能被 vmrun 截断或撑爆。与 _safe_text 对齐：拦 C0+DEL，
+        默认上限 1024（快照/设备名远用不到这么长），超长直接友好拒绝。
+        """
+        if not isinstance(value, str) or not value.strip():
+            raise VMError(f"{what} 不能为空")
+        v = value.strip()
+        if _has_ctl(v):
+            raise VMError(f"{what} 不能包含控制字符：{value!r}")
+        bad = _UNICODE_DANGER_RE.search(v)
+        if bad:
+            raise VMError(f"{what} 不能包含 Unicode 控制/同形字符"
+                          f"（U+{ord(bad.group()):04X}）：{value!r}")
+        if len(v) > max_len:
+            raise VMError(f"{what} 过长（上限 {max_len} 字符，实际 {len(v)}）")
+        return v
+
+    @staticmethod
+    def _safe_action(value: str, what: str, max_len: int = 128) -> str:
+        """分派类 action/group 必须可 .lower()；直接调 core 时也要给友好错误。
+
+        长度有界：action 是内部枚举（start/stop/tcp/...），超长值只会出现在
+        "不支持的操作：{action}" 的错误回显里，10 万字符会把 MCP 响应撑爆。
+        """
+        if not isinstance(value, str) or not value.strip():
+            raise VMError(f"{what} 必须是非空字符串，实际 {value!r}")
+        v = value.strip()
+        if len(v) > max_len:
+            raise VMError(f"{what} 过长（上限 {max_len} 字符，实际 {len(v)}）")
+        return v.lower()
 
     @staticmethod
     def _safe_rest_id(value, what: str = "vm_id") -> str:
@@ -288,45 +536,264 @@ class VM:
         return v
 
     @staticmethod
-    def _nonneg(value, what: str, *, integer: bool = False):
+    def _nonneg(value, what: str, *, integer: bool = False,
+                maximum: int | float | None = None):
         """共用入口的数值边界：MCP/CLI 已校验，但直接调用 core 的代码同样要受保护。
 
         负数会让切片语义反转（history(-1) 变成"除最后一条外全部"），
         clean(hours=-1) 会把截止日期算到未来从而清光结果；NaN/无穷也会产生
         难以解释的行为。这里统一转成 VMError，避免把脏值传到业务层。
+
+        maximum 用于有天然上限的参数（如 PID 是 32 位）——默认 None 保持既有调用
+        的行为不变，需要收敛的调用点显式传入。
         """
         if isinstance(value, bool):
             raise VMError(f"{what} 必须是数字，不能是布尔值")
         # int(1.9) 会静默截断成 1；计数类参数不该悄悄改变用户意图。
         if integer and isinstance(value, float) and not value.is_integer():
             raise VMError(f"{what} 必须是整数：{value!r}")
+        if not _is_ascii_number(value, integer_only=integer):
+            raise VMError(f"{what} 必须是 ASCII {'整数' if integer else '数字'}：{value!r}")
         try:
             num = int(value) if integer else float(value)
         except (TypeError, ValueError, OverflowError):
             raise VMError(f"{what} 必须是{'整数' if integer else '数字'}：{value!r}")
-        if not math.isfinite(num):
+        # math.isfinite 会把超大 int 转 float，10**400 / 2**2000 这类合法大整数
+        # 会抛 OverflowError（MCP 层 _is_finite_number 已处理，但直接调 core 的
+        # CLI/脚本没有那层守护）。int 本身天然有限，只有 float 才需要判 isfinite。
+        if isinstance(num, float) and not math.isfinite(num):
             raise VMError(f"{what} 必须是有限数值：{value!r}")
         if num < 0:
             raise VMError(f"{what} 不能为负数：{num}")
+        if maximum is not None and num > maximum:
+            raise VMError(f"{what} 不能超过 {maximum}：{num}")
         return num
 
     @staticmethod
     def _safe_port(value, what: str = "port") -> int:
-        """端口必须是 1~65535 的整数；0 是 schema 的'未提供'哨兵，不能下发。"""
+        """端口必须是 1~65535 的整数；0 是 schema 的'未提供'哨兵，不能下发。
+
+        非整数浮点（如 80.9）此前被 int() 静默截断成 80，而字符串 '80.9' 却因
+        int('80.9') 抛错被拒绝——同一意图两种写法结果相反，且静默改变用户指定的
+        端口。这里与 _safe_int 对齐：float 必须是整数值才接受。
+        """
         if isinstance(value, bool):
+            raise VMError(f"{what} 必须是 1~65535 的整数：{value!r}")
+        if isinstance(value, float) and not value.is_integer():
+            raise VMError(f"{what} 必须是整数，不能是小数为 {value!r}")
+        if not _is_ascii_number(value, integer_only=True):
             raise VMError(f"{what} 必须是 1~65535 的整数：{value!r}")
         try:
             n = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # int(float('inf')) 抛 OverflowError；不接住会把脏值变成 traceback
             raise VMError(f"{what} 必须是 1~65535 的整数：{value!r}")
         if not 1 <= n <= 65535:
             raise VMError(f"{what} 必须在 1~65535：{n}")
         return n
 
     @staticmethod
+    def _safe_ipv4(value, what: str = "ip") -> str:
+        """校验 IPv4 地址格式：vmrun 端口转发的 guest IP 必须是合法 IPv4。
+
+        非法值（如 '999.1.1.1'、'1.2.3.4;evil'、'not-an-ip'）此前会被原样
+        拼进 vmrun 命令，服务端只报一句含糊的失败，排查困难。这里在核心层
+        用标准库 ipaddress 明确拒绝，且不引入第三方依赖。
+        """
+        if not isinstance(value, str):
+            raise VMError(f"{what} 必须是 IPv4 地址字符串，实际 {type(value).__name__}")
+        ip = value.strip()
+        # ipaddress 只接受纯 IPv4 字面量；reject 主机名/带端口/前导零等歧义写法。
+        try:
+            import ipaddress
+            parsed = ipaddress.ip_address(ip)
+        except ValueError:
+            raise VMError(f"{what} 必须是合法的 IPv4 地址：{value!r}")
+        if parsed.version != 4:
+            raise VMError(f"{what} 必须是 IPv4 地址（收到 IPv6）：{value!r}")
+        return ip
+
+    @staticmethod
+    def _safe_variable_scope(value, what: str = "scope") -> str:
+        """vmrun readVariable/writeVariable 的 scope 白名单。
+
+        只接受 runtimeConfig / globalConfig。此前任意字符串（'../../evil'、
+        'memory'）会被原样传给 vmrun 生成无效命令，报错含糊难排查；白名单
+        还能防止把非预期的作用域名透传到客户机。
+        """
+        s = value.strip() if isinstance(value, str) else value
+        if s not in ("runtimeConfig", "globalConfig"):
+            raise VMError(f"{what} 只能是 runtimeConfig 或 globalConfig：{_brief(value)}")
+        return s
+
+    @staticmethod
+    def _safe_text(value, what: str, *, allow_empty: bool = False,
+                   max_len: int = 4096) -> str:
+        """校验拼进命令行/路径的文本参数：类型、控制字符、长度。
+
+        MCP/CLI 的 schema 挡不住直接调 VM 类的脚本；这类参数一旦含换行或超长，
+        会被 vmrun/PowerShell 当成额外参数或撑爆命令行。统一在核心层再挡一次。
+        """
+        if not isinstance(value, str):
+            raise VMError(f"{what} 必须是字符串，实际 {type(value).__name__}")
+        if not allow_empty and not value.strip():
+            raise VMError(f"{what} 不能为空")
+        if _has_ctl(value):
+            raise VMError(f"{what} 不能包含控制字符：{value!r}")
+        # 只拦真正的控制/格式字符；全角标点在中文脚本/粘贴文本里合法，不误伤。
+        bad = _UNICODE_CTRL_RE.search(value)
+        if bad:
+            raise VMError(f"{what} 不能包含 Unicode 控制字符"
+                          f"（U+{ord(bad.group()):04X}）")
+        if len(value) > max_len:
+            raise VMError(f"{what} 过长（上限 {max_len} 字符，实际 {len(value)}）")
+        return value
+
+    @staticmethod
+    def _safe_script(value: str, what: str = "script",
+                     max_len: int = 8 * 1024 * 1024) -> str:
+        """校验 PowerShell 脚本文本：允许换行/制表，拒绝 NUL 与危险控制字符。
+
+        submit() 之前错误地复用了 _safe_text——后者把 \\n/\\t 当作控制字符拒绝，
+        导致任何多行脚本（vm_run 的常规用法、batch 的顺序模式、桥接脚本）都在
+        核心层被拦下，只有单行能跑。测试长期只用单行脚本所以没暴露。
+
+        脚本是要写入 .ps1 交给 PowerShell 解释的正文，换行/制表是语法的一部分，
+        必须放行；真正危险的是会破坏解析/显示欺骗的字符：
+          * NUL(0x00)：会让下游按 C 字符串截断；
+          * 除 \\t\\n\\r 外的 C0 控制字符与 DEL(0x7F)：破坏按行解析；
+          * 孤立 surrogate 与 Unicode 格式字符（零宽/方向标记等）：写文件会
+            UnicodeEncodeError，或造成显示欺骗。
+        全角标点在 PowerShell 正文里合法，不误伤（与 _safe_text 口径一致）。
+        """
+        if not isinstance(value, str):
+            raise VMError(f"{what} 必须是字符串，实际 {type(value).__name__}")
+        if not value.strip():
+            raise VMError(f"{what} 不能为空")
+        for ch in value:
+            o = ord(ch)
+            if o == 0:
+                raise VMError(f"{what} 不能包含 NUL 字符（U+0000）")
+            if (o < 32 and ch not in "\t\r\n") or o == 127:
+                raise VMError(f"{what} 不能包含控制字符（U+{o:04X}）")
+            if 0xD800 <= o <= 0xDFFF:
+                raise VMError(f"{what} 不能包含孤立 surrogate（U+{o:04X}），"
+                              f"请检查脚本来源编码")
+        bad = _UNICODE_CTRL_RE.search(value)
+        if bad:
+            raise VMError(f"{what} 不能包含 Unicode 控制字符"
+                          f"（U+{ord(bad.group()):04X}）")
+        if len(value) > max_len:
+            raise VMError(f"{what} 过长（上限 {max_len} 字符，实际 {len(value)}）")
+        return value
+
+    @staticmethod
+    def _safe_timeout(value, what: str = "timeout", *,
+                      maximum: float = 86400.0) -> float:
+        """校验超时：有限正数且有上限。防止 NaN/负数/1e9 让等待预算失效。"""
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise VMError(f"{what} 必须是有限正数：{value!r}")
+        if not _is_ascii_number(value):
+            raise VMError(f"{what} 必须是有限正数：{value!r}")
+        try:
+            n = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise VMError(f"{what} 必须是有限正数：{value!r}")
+        if not math.isfinite(n) or n <= 0:
+            raise VMError(f"{what} 必须是有限正数：{value!r}")
+        if n > maximum:
+            raise VMError(f"{what} 不能超过 {maximum} 秒，实际 {n}")
+        return n
+
+    @staticmethod
+    def _safe_int(value, what: str, *, minimum: int = 0,
+                  maximum: int = 2 ** 31 - 1) -> int:
+        """校验整数参数：拒绝 bool/非整数浮点/越界，避免切片反转或超大 PID。"""
+        if isinstance(value, bool):
+            raise VMError(f"{what} 必须是整数，不能是布尔值")
+        if isinstance(value, float) and not value.is_integer():
+            raise VMError(f"{what} 必须是整数：{value!r}")
+        if not _is_ascii_number(value, integer_only=True):
+            raise VMError(f"{what} 必须是整数：{value!r}")
+        try:
+            n = int(value)
+        except (TypeError, ValueError, OverflowError):
+            raise VMError(f"{what} 必须是整数：{value!r}")
+        if not minimum <= n <= maximum:
+            raise VMError(f"{what} 必须在 {minimum}~{maximum}：{n}")
+        return n
+
+    @staticmethod
     def _ps_literal(value) -> str:
         """包成 PowerShell 单引号字面量：内部单引号翻倍，避免脚本被截断或注入。"""
         return "'" + str(value).replace("'", "''") + "'"
+
+    def _secrets(self) -> list[str]:
+        """收集当前配置里的所有明文凭据，供出口脱敏统一使用（单一真相源）。
+
+        覆盖 guest.user/password、http.token，以及 REST 用户名/密码（若配置里
+        直接写了）。只返回长度 >= 3 的值：太短的串替换会把正常输出（如 "a"）
+        打得千疮百孔，反而破坏可读性。调用方拿它去 replace。
+        """
+        out: list[str] = []
+        g = self.cfg.get("guest")
+        if isinstance(g, dict):
+            for k in ("password", "user"):
+                v = g.get(k)
+                if isinstance(v, str) and len(v) >= 3:
+                    out.append(v)
+        h = self.cfg.get("http")
+        if isinstance(h, dict):
+            v = h.get("token")
+            if isinstance(v, str) and len(v) >= 3:
+                out.append(v)
+        r = self.cfg.get("rest")
+        if isinstance(r, dict):
+            for k in ("username", "password"):
+                v = r.get(k)
+                if isinstance(v, str) and len(v) >= 3:
+                    out.append(v)
+        # 环境变量注入的 REST 凭据同样要脱敏
+        for k in ("VMREST_USERNAME", "VMREST_PASSWORD"):
+            v = os.environ.get(k)
+            if isinstance(v, str) and len(v) >= 3:
+                out.append(v)
+        # REST Basic Auth 用的是 base64(user:password)；错误/调试输出可能回显
+        # 这段编码串。加上编码形式，让 _redact 连编码后的凭据一起抹掉。
+        import base64
+        r_user = (r.get("username") if isinstance(r, dict) else None) \
+            or os.environ.get("VMREST_USERNAME") or ""
+        r_pass = (r.get("password") if isinstance(r, dict) else None) \
+            or os.environ.get("VMREST_PASSWORD") or ""
+        if r_user and r_pass:
+            try:
+                out.append(base64.b64encode(
+                    f"{r_user}:{r_pass}".encode()).decode("ascii"))
+            except Exception:
+                pass
+        # 去重且长的排前面：若一个凭据是另一个的子串，先替换长的，避免
+        # 短串先把长串的一部分换掉，导致长串残留半截。
+        seen = set()
+        uniq = []
+        for v in sorted(out, key=len, reverse=True):
+            if v not in seen:
+                seen.add(v)
+                uniq.append(v)
+        return uniq
+
+    def _redact(self, text):
+        """把已知凭据从文本里抹掉（统一脱敏出口）。非字符串先转字符串。
+
+        vmrun 报错会回显 `-gp <密码>`；客户机脚本可能打印 token/用户名；
+        doctor/http test 等把外部输出回给 MCP 时都必须经过这里，避免明文
+        凭据沿响应链泄露给 AI 客户端与日志。
+        """
+        if text is None:
+            return ""
+        s = text if isinstance(text, str) else str(text)
+        for secret in self._secrets():
+            s = s.replace(secret, "***")
+        return s
 
     @staticmethod
     def _write_bytes_atomic(path: Path, data: bytes) -> None:
@@ -349,12 +816,30 @@ class VM:
 
     def guest_path(self, host_path: Path) -> str:
         """把主机共享目录下的路径翻译成客户机路径。"""
-        rel = Path(host_path).resolve().relative_to(self.host_root.resolve())
+        try:
+            rel = Path(host_path).resolve().relative_to(self.host_root.resolve())
+        except ValueError as e:
+            # 直接调 core 传了共享盘之外的路径时，relative_to 会抛裸 ValueError；
+            # 调用方只会看到堆栈，看不出"路径越界"这个真实原因。
+            raise VMError(f"主机路径不在共享盘内：{host_path}（根目录 {self.host_root}）") from e
         return str(Path(self.share["guest_root"]) / rel)
 
     # ======================================================================
     # VNC
     # ======================================================================
+    def _vnc_cfg(self) -> dict:
+        """取并校验 VNC 配置；缺失时给明确提示，而不是 KeyError/AttributeError 刷栈。"""
+        v = self.cfg.get("vnc")
+        if not isinstance(v, dict) or not v.get("host") or not v.get("port"):
+            raise VNCUnavailable("配置缺少 vnc.host / vnc.port；"
+                                 "若只用直连或 HTTP 通道可忽略此提示")
+        try:
+            port = self._safe_port(v["port"], "vnc.port")
+        except VMError as e:
+            raise VNCUnavailable(f"VNC 配置错误：{e}") from e
+        return {"host": str(v["host"]), "port": port,
+                "password": v.get("password") or None}
+
     @staticmethod
     def _vnc_is_live(c) -> bool:
         """
@@ -392,10 +877,10 @@ class VM:
             from vncdotool import api
         except ImportError:
             raise VNCUnavailable("未安装 vncdotool，请执行：pip install vncdotool")
-        v = self.cfg.vnc
+        v = self._vnc_cfg()
         addr = f"{v['host']}::{v['port']}"
         try:
-            c = api.connect(addr, password=v.get("password") or None)
+            c = api.connect(addr, password=v["password"])
         except Exception as e:
             raise VNCUnavailable(f"VNC 连接失败 {addr}：{e}")
         c.timeout = 60
@@ -437,7 +922,10 @@ class VM:
     def vnc_alive(self) -> bool:
         """VNC 端口是否可连（不做协议握手，够快）。"""
         import socket
-        v = self.cfg["vnc"]
+        try:
+            v = self._vnc_cfg()
+        except VNCUnavailable:
+            return False  # 没配 VNC 不算故障，status/doctor 照常检查其它通道
         s = socket.socket(); s.settimeout(1.5)
         try:
             s.connect((v["host"], v["port"]))
@@ -490,6 +978,11 @@ class VM:
 
     def type_text(self, text: str, delay: float | None = None) -> None:
         """逐字符输入。delay 默认取配置，太快会被客户机丢字符。仅支持 ASCII。"""
+        text = self._safe_text(text, "text", allow_empty=True, max_len=8192)
+        non_ascii = [c for c in text if not c.isascii()]
+        if non_ascii:
+            raise VMError("type_text 仅支持 ASCII，非 ASCII 字符请用 paste_text："
+                          + repr("".join(non_ascii[:5])))
         delay = self.cfg.get("type_delay", 0.012) if delay is None else delay
         delay = self._nonneg(delay, "delay")
         for ch in text:
@@ -521,6 +1014,7 @@ class VM:
         ThreadedVNCClientProxy 的 protocol 引用会被置空，后续 keyPress 必失败。
         因此这里 clientCutText 和 ctrl-v 全部走底层 transport，彻底绕开代理。
         """
+        text = self._safe_text(text, "text", allow_empty=True, max_len=1024 * 1024)
         if not text:
             return
         from struct import pack
@@ -545,14 +1039,20 @@ class VM:
         发送组合键，如 'win-r'、'ctrl-a'、'alt-f4'、'enter'、'esc'。
         'win' 是别名，映射到 vncdotool 认识的 'super'。
         """
+        spec = self._safe_text(spec, "key spec", max_len=128)
         parts = [p.strip().lower() for p in spec.replace("+", "-").split("-") if p.strip()]
+        if not parts:
+            raise VMError("key 组合键不能为空：" + repr(spec))
         parts = ["super" if p == "win" else p for p in parts]
         combo = parts[0] if len(parts) == 1 else "-".join(parts)
         self._vnc_call(lambda c: c.keyPress(combo))
 
     def click(self, x: int, y: int, button: int = 1) -> None:
+        x = self._safe_int(x, "x", minimum=0, maximum=65535)
+        y = self._safe_int(y, "y", minimum=0, maximum=65535)
+        button = self._safe_int(button, "button", minimum=1, maximum=3)
         def do(c):
-            c.mouseMove(int(x), int(y))
+            c.mouseMove(x, y)
             # 必须成对 press/up：只 press 不 up 会让鼠标一直处于按下状态，
             # 后续点击/拖拽都会异常（早期版本漏了 mouseUp）。
             c.mousePress(button)
@@ -568,6 +1068,8 @@ class VM:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             path = self.debug_dir / f"shot_{stamp}.png"
         else:
+            if not isinstance(path, (str, os.PathLike)):
+                raise VMError(f"screenshot 路径必须是字符串，实际 {type(path).__name__}")
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
         self._vnc_call(lambda c: c.captureScreen(str(path)))
@@ -580,6 +1082,10 @@ class VM:
     def direct_available(self) -> bool:
         """是否配置了 guest 凭据，且 vmrun 与 vmx 都真实可用。"""
         g = self.cfg.get("guest")
+        # 手改 config.json 把 guest 写成字符串/数组时，旧实现 .get 会抛 AttributeError；
+        # 这里按"凭据不可用"处理，让通道降级而不是把 traceback 抛给 MCP。
+        if not isinstance(g, dict):
+            return False
         return bool(
             g and g.get("user") and g.get("password")
             and find_vmrun().is_file()
@@ -613,6 +1119,9 @@ class VM:
         except OSError as e:
             return -1, f"vmrun 直连启动失败：{type(e).__name__}: {e}"
         out = (p.stdout or "") + (p.stderr or "")
+        # -gp 密码/客户机打印的 token 都可能回显；统一走 _redact 单一真相源
+        # （此前只脱敏 guest.user/password，漏了 http.token 与 REST 凭据）。
+        out = self._redact(out)
         self.log("直连执行 rc=", p.returncode, out[:120])
         return p.returncode, out
 
@@ -626,7 +1135,9 @@ class VM:
         runner = root + "\\r.ps1"
         # command 是一段 PowerShell 代码（外层 _vmrun_direct 会用 -EncodedCommand 执行）。
         # & 调用 UNC 路径的 r.ps1；外层已带 -ExecutionPolicy Bypass。
-        cmd = f"& '{runner}'"
+        # root 来自可配置的 UNC 路径，必须走 _ps_literal 转义：手写 '{runner}'
+        # 遇到路径里的单引号会提前闭合字符串导致语法破损/注入。
+        cmd = f"& {self._ps_literal(runner)}"
         rc, out = self._vmrun_direct(cmd, timeout=timeout)
         if rc != 0:
             self.log("直连触发失败:", out[:200])
@@ -650,11 +1161,20 @@ class VM:
             return False
         age = time.time() - hb.stat().st_mtime
         limit = self.cfg.get("agent_heartbeat_seconds", 10)
+        try:
+            limit = _strict_number(limit, "agent_heartbeat_seconds")
+            # NaN 会让 age<=NaN 恒 False（新鲜心跳被误报死亡）；inf 会让任意陈旧
+            # 心跳恒"存活"。二者都不是可用阈值，回退默认值。
+            if not math.isfinite(limit) or limit <= 0:
+                limit = 10.0
+        except (TypeError, ValueError, OverflowError):
+            limit = 10.0
         return age <= limit
 
     def submit(self, script: str, name: str | None = None) -> str:
         """把一段 PowerShell 代码作为任务投递到共享盘。"""
         self.ensure_layout()
+        script = self._safe_script(script, "script", max_len=8 * 1024 * 1024)
         # name 可穿越目录（内部 batch / 直接调用可传），先校验成简单文件名
         job = self._safe_child_name(name, "job name") if name else self._new_job_name()
         # 同名 job 若仍在 in/ 排队或 run/ 执行，重新投递会删掉它的旧结果并覆盖脚本：
@@ -670,8 +1190,11 @@ class VM:
             if p.exists():
                 try:
                     p.unlink()
-                except OSError:
-                    pass
+                except OSError as e:
+                    # 不能静默放过：旧 .done 还在的话，wait() 会立刻读到上一次的
+                    # 退出码和输出，把新任务误判成已完成。宁可拒绝投递并说清原因。
+                    raise VMError(f"无法清理旧任务结果 {p}：{e}；"
+                                  f"请检查文件占用/权限，或换一个 job 名") from e
         target = self.in_dir / (job + ".ps1")
         # agent.ps1 每 2 秒扫描 in/*.ps1 并立刻 Move-Item 执行。直接写目标文件
         # 会让代理在大脚本尚未写完时把它拾走，执行到半截就报语法错误。
@@ -686,15 +1209,24 @@ class VM:
         if not done.is_file():
             return None
         try:
-            code = int((done.read_text(encoding="utf-8-sig", errors="replace") or "0").strip() or 0)
-        except ValueError:
-            code = 0
+            raw = done.read_text(encoding="utf-8-sig", errors="replace").strip()
+            # isdigit() 对全角/阿拉伯数字也返回 True，int('１２')==12 会把
+            # 污染退出码静默转成合法值；用 ASCII-only 正则与全局口径一致。
+            code = int(raw) if re.fullmatch(r"-?[0-9]+", raw) and len(raw) <= 20 else 0
+        except OSError:
+            # .done 可能正在被 r.ps1 写入/替换，读失败就当还没完成，
+            # 让 wait 继续轮询，而不是把 OSError 抛给 MCP 刷栈。
+            return None
         text = ""
         if log.is_file():
-            text = log.read_text(encoding="utf-8-sig", errors="replace")
+            try:
+                text = log.read_text(encoding="utf-8-sig", errors="replace")
+            except OSError:
+                text = ""  # 日志暂时读不到不影响退出码的返回
         return code, text
 
     def wait(self, job: str, timeout: float) -> tuple[int, str] | None:
+        timeout = self._safe_timeout(timeout, "timeout")
         # 自适应轮询：结果通常在触发后几十毫秒内就落盘（direct 触发是同步的，
         # 返回时 r.ps1 已跑完），固定 0.25s 轮询会白等约 200ms。
         # 前 1.2s 用 20ms 快速轮询覆盖绝大多数场景，之后退避到 100ms 降低空转。
@@ -716,14 +1248,38 @@ class VM:
     def http_config(cfg) -> dict | None:
         """返回归一化的 http 配置；未配置则返回 None。"""
         h = cfg.get("http")
-        if not h or not h.get("host"):
+        if h is None:
             return None
+        # 配置写错类型时给明确错误，不要等到 urlopen/add_header 再抛底层异常。
+        if not isinstance(h, dict):
+            raise VMError(f"http 配置错误：必须是对象，实际 {type(h).__name__}")
+        if not h.get("host"):
+            return None
+        if not isinstance(h["host"], str) or not h["host"].strip():
+            raise VMError(f"http 配置错误：host 必须是非空字符串，实际 {h['host']!r}")
+        # host/token 都会拼进客户机计划任务的 -Argument 字符串；引号、空白或
+        # 控制字符会把参数切碎，服务起来后永远鉴权失败或绑错地址。
+        if any(c in h["host"] for c in ('"', "'", '\r', '\n', '\x00')) \
+                or any(ch.isspace() for ch in h["host"]):
+            raise VMError(f"http 配置错误：host 不能含引号、空白或控制字符：{h['host']!r}")
+        token = h.get("token", "vmmcp-secret")
+        if not isinstance(token, str) or not token:
+            raise VMError(f"http 配置错误：token 必须是非空字符串，实际 {token!r}")
+        if any(c in token for c in ('"', "'", '\r', '\n', '\x00')) \
+                or any(ch.isspace() for ch in token):
+            raise VMError("http 配置错误：token 不能含引号、空白或控制字符"
+                          "（会破坏客户机计划任务参数）")
         # 用户手改 config.json 时填错类型是常见事；直接 int()/float() 会抛
         # ValueError，被 call_tool 当成意外异常回一堆栈。统一转成 VMError。
         try:
-            port = int(h.get("port", 8080))
-            timeout = float(h.get("timeout", 20))
-        except (TypeError, ValueError):
+            # 严格解析：bool/全角/小数端口此前会被裸 int()/float() 接受
+            # （int(True)=1、int('８０８０')=8080、int(80.9)=80），
+            # 与 _safe_port/MCP 层的 ASCII-only + 拒绝 bool 口径不一致。
+            port = _strict_number(h.get("port", 8080), "port", integer=True)
+            # 手改配置时写进超大整数（10**400）会让 float() 抛 OverflowError；
+            # 与 TypeError/ValueError 一样收敛成可读的配置错误，别让 doctor 刷栈。
+            timeout = _strict_number(h.get("timeout", 20), "timeout")
+        except (TypeError, ValueError, OverflowError):
             raise VMError("http 配置错误：port 和 timeout 必须是数字")
         if not 1 <= port <= 65535:
             raise VMError(f"http 配置错误：port 必须在 1~65535，实际 {port}")
@@ -731,9 +1287,21 @@ class VM:
             raise VMError(f"http 配置错误：timeout 必须是有限数值，实际 {timeout!r}")
         if timeout <= 0:
             raise VMError(f"http 配置错误：timeout 必须大于 0，实际 {timeout}")
+        # 客户机服务里的脚本执行上限要略短于主机等待窗口：超时后服务还能把
+        # "已终止"的正文回给主机，而不是让主机先 socket timeout、客户端空等。
+        # 下限是 1 而不是 5：http.timeout=4 时旧公式给出 5，客户机反而比主机
+        # 晚 1 秒才强杀，主机先 socket timeout，拿不到 124 退出码和错误正文。
+        exec_timeout = max(1, int(timeout) - 3)
         path = h.get("path") or "/vmmcp/"
         if not isinstance(path, str):
             raise VMError(f"http 配置错误：path 必须是字符串，实际 {path!r}")
+        if any(ord(c) < 32 or ord(c) == 127 for c in path):
+            raise VMError("http 配置错误：path 不能含控制字符")
+        # path 会拼进 http://host:port{path}。'?'(query)/'#'(fragment)/空格/
+        # 反斜杠/引号会改变 URL 语义或直接让 urlopen 抛底层错误，且探活失败
+        # 信息很难定位（表现为"服务未启动"而不是"配置写错"）。在入口就拒绝。
+        if any(c in path for c in ('?', '#', '\\', '"', "'", ' ', '\t')):
+            raise VMError(f"http 配置错误：path 不能含 ? # 反斜杠 引号或空白：{path!r}")
         # 用户手改配置时容易漏掉前导斜杠；原样拼接会得到
         # http://host:8080vmmcp/ 这种无效 URL，且探活失败信息很难定位。
         if not path.startswith("/"):
@@ -742,8 +1310,9 @@ class VM:
             "host": h["host"],
             "port": port,
             "path": path,
-            "token": h.get("token", "vmmcp-secret"),
+            "token": token,
             "timeout": timeout,
+            "exec_timeout": exec_timeout,
         }
 
     def http_alive(self) -> bool:
@@ -763,29 +1332,61 @@ class VM:
             self.log("http 探活失败:", type(e).__name__, e)
             return False
 
+    @staticmethod
+    def _read_http_body(stream, limit: int | None = None) -> str:
+        """分块读取 HTTP 响应并限制总字节数，超出部分用可读标记替代。"""
+        limit = MAX_HTTP_RESPONSE if limit is None else limit
+        buf = bytearray()
+        while len(buf) < limit + 1:
+            chunk = stream.read(min(65536, limit + 1 - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        truncated = len(buf) > limit
+        if truncated:
+            del buf[limit:]
+        text = bytes(buf).decode("utf-8", errors="replace")
+        if truncated:
+            text += f"\n...（HTTP 响应超过 {limit} 字节，已截断；可用 vm_put/vm_file 取回完整文件）..."
+        return text
+
     def http_exec(self, script: str, timeout: float | None = None) -> tuple[int, str]:
         """通过 HTTP 通道执行脚本，返回 (exit_code, output)。"""
         h = self.http_config(self.cfg)
         if not h:
             raise VMError("未配置 http 通道")
+        script = self._safe_text(script, "script", allow_empty=True, max_len=1024 * 1024)
         import urllib.request
         url = f"http://{h['host']}:{h['port']}{h['path']}"
         data = script.encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
         req.add_header("X-VMMCP-Token", h["token"])
         req.add_header("Content-Type", "text/plain; charset=utf-8")
-        to = timeout or h["timeout"]
+        if timeout is None:
+            to = h["timeout"]
+        else:
+            # 直接调用 VM 类时可能传字符串/NaN/负数/超大整数；统一走 _safe_timeout，
+            # 它会把 10**400 这类 int→float 溢出也收敛成 VMError（旧的
+            # float(timeout) 会抛 OverflowError 泄漏到 MCP 刷栈），并加上 24h 上限。
+            to = self._safe_timeout(timeout, "http timeout")
         with urllib.request.urlopen(req, timeout=to) as r:
-            body = r.read().decode("utf-8", errors="replace")
+            body = self._read_http_body(r)
         # 首行 VMMCP_EXIT=N，其余为输出
         first, _, rest = body.partition("\n")
         if first.startswith("VMMCP_EXIT="):
             try:
-                code = int(first.split("=", 1)[1])
+                raw_code = first.split("=", 1)[1].strip()
+                # 客户机脚本异常可能回超长串；限制长度避免 int() 触发
+                # Python 3.11+ 的 4300 位限制把解析变成异常。
+                # ASCII-only：int('１２')==12 会静默接受全角污染值，统一拒绝。
+                code = int(raw_code) if re.fullmatch(r"-?[0-9]+", raw_code) \
+                    and len(raw_code) <= 20 else 1
             except ValueError:
                 code = 1
-            return code, rest
-        return 0, body
+            # 客户机脚本可能回显 X-VMMCP-Token 请求头（调试时常见）或打印凭据；
+            # 这些都是本工具注入/管理的明文凭据，出口统一脱敏。
+            return code, self._redact(rest)
+        return 0, self._redact(body)
 
     def http_install(self) -> dict:
         """在客户机部署 HTTP 常驻服务（发布脚本 + direct 执行安装）。"""
@@ -802,6 +1403,8 @@ class VM:
         cfg = {
             "port": h["port"], "token": h["token"], "bind_ip": h["host"],
             "runner_path": root + "\\r.ps1",
+            # 旧版安装脚本/测试 stub 可能没有此字段，回退到安全上限
+            "exec_timeout": h.get("exec_timeout", 30),
         }
         cfg_path = self.host_root / "http_config.json"
         # 客户机安装脚本会读这个文件；原子发布避免它读到写了一半的 token。
@@ -809,10 +1412,16 @@ class VM:
         # vmrun 独立 session 里 Z: 映射不可见，必须用 UNC 路径（复用上面归一化的 root）
         runner = root + "\\http_install.ps1"
         # direct 执行安装脚本（WMI 造独立进程 + 注册计划任务）
-        rc, out = self._vmrun_direct(f"& '{runner}'", timeout=90)
+        # root 来自可配置 UNC 路径，走 _ps_literal 转义避免单引号提前闭合
+        rc, out = self._vmrun_direct(f"& {self._ps_literal(runner)}", timeout=90)
         # cfg 里的 token 是明文凭据：安装脚本需要它，但绝不能回给 MCP/AI 客户端。
         public_cfg = {k: v for k, v in cfg.items() if k != "token"}
-        return {"ok": rc == 0, "rc": rc, "output": out.strip(),
+        # 安装脚本/计划任务可能把 -Token 参数回显到 stdout；token 是明文凭据，
+        # 必须在回给 MCP/日志前替换掉，避免沿输出链泄露。
+        safe_out = out.strip()
+        if h.get("token"):
+            safe_out = safe_out.replace(h["token"], "***")
+        return {"ok": rc == 0, "rc": rc, "output": safe_out,
                 "config": public_cfg, "token_set": True,
                 "hint": "部署后可调 vm_http(action='test') 验证（CLI: vmctl http test）"}
 
@@ -823,7 +1432,11 @@ class VM:
         rc, out = self._vmrun_direct(
             "Unregister-ScheduledTask -TaskName 'VMMCP-HttpBridge' -Confirm:$false -EA SilentlyContinue; 'STOPPED'",
             timeout=30)
-        return {"ok": rc == 0, "output": out.strip()}
+        h = self.http_config(self.cfg)
+        safe_out = out.strip()
+        if h and h.get("token"):
+            safe_out = safe_out.replace(h["token"], "***")
+        return {"ok": rc == 0, "output": safe_out}
 
     def _clear_modals(self) -> None:
         """清掉可能挡住的对话框，避免按键落到错误的地方。"""
@@ -913,7 +1526,9 @@ class VM:
         timeout = timeout or self.cfg.get("default_timeout", 120)
         timeout = self._nonneg(timeout, "timeout")
         retries = retries if retries is not None else self.cfg.get("launch_retries", 3)
-        retries = self._nonneg(retries, "retries", integer=True)
+        # retries 决定 VNC 触发次数，无上限时 retries=10**9 会让 run() 里
+        # `range(1, retries+1)` 变成事实上的死循环（每轮还有 sleep）。
+        retries = self._nonneg(retries, "retries", integer=True, maximum=10000)
         if prefer_direct is None:
             prefer_direct = self.cfg.get("prefer_direct", True)
         # no_direct 直接禁用直连（与 CLI --no-direct / MCP no_direct 语义一致）
@@ -1038,10 +1653,13 @@ class VM:
             mode, t0)
 
     def _result(self, job, code, out, mode, t0) -> dict:
+        # run() 各通道失败的 trace 里嵌入了异常文本（如 f"直连异常：{e}"），
+        # 而 vmrun 异常可能含 -gp 密码、http 异常可能含 token。所有 run/exec
+        # 结果都经过这里，统一在出口脱敏，避免凭据沿 trace 泄露。
         return {
             "ok": code == 0,
             "exit_code": code,
-            "output": out,
+            "output": self._redact(out),
             "job": job,
             "mode": mode,
             "elapsed": round(time.time() - t0, 2),
@@ -1049,6 +1667,7 @@ class VM:
 
     def exec(self, command: str, **kw) -> dict:
         """执行一条命令（自动包成 PowerShell 脚本）。"""
+        command = self._safe_text(command, "command", allow_empty=True, max_len=8 * 1024 * 1024)
         script = "$ErrorActionPreference = 'Continue'\n" + command + "\n"
         return self.run(script, **kw)
 
@@ -1057,6 +1676,7 @@ class VM:
     # ======================================================================
     def agent_install(self, timeout: float = 30) -> dict:
         """启动常驻代理并等待心跳出现。"""
+        timeout = self._safe_timeout(timeout, "timeout")
         self.ensure_layout()
         stop = self.host_root / "stop.flag"
         if stop.exists():
@@ -1081,7 +1701,7 @@ class VM:
     def agent_stop(self) -> dict:
         stop = self.host_root / "stop.flag"
         self.ensure_layout()
-        stop.write_text("stop", encoding="utf-8")
+        self._write_text_atomic(stop, "stop", encoding="utf-8")
         deadline = time.time() + 15
         while time.time() < deadline:
             if not self.agent_alive():
@@ -1169,6 +1789,7 @@ class VM:
     # ======================================================================
     def doctor(self, fix_agent: bool = False) -> dict:
         """体检整条链路：配置/电源/VNC/共享盘/代理/执行。给出结论和修复建议。"""
+        fix_agent = _as_bool(fix_agent, False)
         checks = []
 
         def add(name, ok, detail, fix=None):
@@ -1189,9 +1810,14 @@ class VM:
             add("虚拟机电源", False, f"ERR {e}", "检查 VMware 是否运行、vmx 路径是否正确")
 
         vnc_ok = self.vnc_alive()
-        v = self.cfg["vnc"]
-        add("VNC 端口", vnc_ok, f"{v['host']}:{v['port']}",
-            None if vnc_ok else "确认虚拟机 VNC 已开启、端口/密码与 config.json 一致")
+        try:
+            v = self._vnc_cfg()
+            vnc_desc = f"{v['host']}:{v['port']}"
+        except VNCUnavailable as e:
+            vnc_desc = f"未配置（{e}）"
+        add("VNC 端口", vnc_ok, vnc_desc,
+            None if vnc_ok else "确认虚拟机 VNC 已开启、端口/密码与 config.json 一致；"
+                                "若只走直连/HTTP 可忽略")
 
         try:
             self.ensure_layout()
@@ -1202,10 +1828,15 @@ class VM:
             None if share_ok else "确认主机共享目录存在且可写")
 
         direct_ok = self.direct_available()
-        g = self.cfg.get("guest") or {}
+        raw_guest = self.cfg.get("guest")
+        # 配置写错类型（如 guest="user:pass"）时 direct_available 已按不可用降级，
+        # 这里不能再对字符串调用 .get，否则体检直接刷 AttributeError。
+        g = raw_guest if isinstance(raw_guest, dict) else {}
         vmx_path = self.cfg.get("vmx") or ""
         if direct_ok:
-            d_detail, d_fix = f"可用（{g.get('user')}）", None
+            # 不回显 guest.user：用户名是敏感信息，且与其他泄露点保持一致
+            # （_redact 也会抹掉它），体检里只需说明凭据已配置即可。
+            d_detail, d_fix = "可用（凭据已配置）", None
         elif not (g.get("user") and g.get("password")):
             d_detail, d_fix = "未配置 guest 凭据", "在 config.json 填 guest.user/password 启用最快通道"
         elif not vmrun.is_file():
@@ -1227,8 +1858,9 @@ class VM:
             r = self.exec("'doctor-' + $env:COMPUTERNAME", timeout=30)
             exec_ok = r["ok"]
             mode = r["mode"]
-            # 去掉 r.ps1 的 ===job/===exit 标记行，只留正文
-            body = self._strip_markers(r["output"]).strip()
+            # 去掉 r.ps1 的 ===job/===exit 标记行，只留正文。
+            # 客户机输出可能含凭据（如脚本打印了 token），回给 MCP 前统一脱敏。
+            body = self._redact(self._strip_markers(r["output"]).strip())
             exec_detail = body if r["ok"] else body[:200]
         add("命令执行", exec_ok, f"{mode} / {exec_detail}",
             None if exec_ok else "先调 vm_screenshot 排查客户机画面（CLI: vmctl shot）")
@@ -1255,6 +1887,7 @@ class VM:
     # 电源 / 状态
     # ======================================================================
     def _vmrun(self, *args, timeout: float = 180) -> tuple[int, str]:
+        timeout = self._safe_timeout(timeout, "timeout")
         exe = find_vmrun()
         if not exe.is_file():
             raise VMError(f"找不到 vmrun：{exe}（可设置 VMRUN_PATH 或加入 PATH）")
@@ -1284,6 +1917,7 @@ class VM:
 
     def power(self, action: str) -> dict:
         """action: start / stop / reset / suspend / status"""
+        action = self._safe_action(action, "action")
         vmx = self.cfg["vmx"]
         if action == "status":
             # 2 秒 TTL 缓存：AI 常连续调 status/doctor，避免重复付 vmrun list 的 ~280ms。
@@ -1296,8 +1930,18 @@ class VM:
                        if ln.strip().lower().endswith(".vmx")]
             target = os.path.normcase(os.path.normpath(vmx))
             alive = any(os.path.normcase(os.path.normpath(p)) == target for p in running)
+            if rc != 0:
+                # vmrun list 失败时不能报"stopped"：那会让 doctor/status 说虚拟机
+                # 没开机，而真实原因可能是 VMware 没运行或 vmx 路径失效。
+                # 查询结果也不缓存，下次调用仍会重新探测。
+                self._power_cache = None
+                result = {"ok": False, "state": "unknown", "running": [],
+                          "raw": out.strip(),
+                          "error": f"无法查询虚拟机电源状态（vmrun 返回 {rc}）："
+                                   f"{out.strip() or '无输出'}"}
+                return result
             result = {
-                "ok": rc == 0,
+                "ok": True,
                 "state": "running" if alive else "stopped",
                 "running": running,
                 "raw": out.strip(),
@@ -1343,7 +1987,10 @@ class VM:
         st["agent_alive"] = self.agent_alive()
         hb = self.host_root / "heartbeat.txt"
         if hb.is_file():
-            st["heartbeat_age"] = round(time.time() - hb.stat().st_mtime, 1)
+            try:
+                st["heartbeat_age"] = round(time.time() - hb.stat().st_mtime, 1)
+            except OSError:
+                pass  # 心跳文件被代理并发删除，不影响整体状态
         return st
 
     # ======================================================================
@@ -1351,6 +1998,7 @@ class VM:
     # ======================================================================
     def put(self, local_path: str, name: str | None = None) -> dict:
         self.ensure_layout()
+        local_path = self._safe_text(local_path, "local_path", max_len=4096)
         src = Path(local_path)
         if not src.is_file():
             raise VMError(f"文件不存在：{src}")
@@ -1360,9 +2008,12 @@ class VM:
 
     def get(self, guest_path: str, out_path: str | None = None) -> dict:
         """从客户机取文件：需要先在客户机里把它复制到共享目录，再调用本方法。"""
+        guest_path = self._safe_text(guest_path, "guest_path", max_len=4096)
         p = Path(guest_path)
         if not p.is_file():
             raise VMError(f"文件不存在：{p}（注意：这里要给主机侧共享目录里的路径）")
+        if out_path is not None and not isinstance(out_path, (str, os.PathLike)):
+            raise VMError(f"out_path 必须是字符串，实际 {type(out_path).__name__}")
         dst = Path(out_path) if out_path else HERE / "recv" / p.name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(p, dst)
@@ -1373,7 +2024,7 @@ class VM:
     # ======================================================================
     def history(self, limit: int = 10) -> dict:
         """列出最近完成的任务。按 .done 的修改时间倒序，不读大段输出。"""
-        limit = self._nonneg(limit, "limit", integer=True)
+        limit = self._safe_int(limit, "limit", minimum=0, maximum=10000)
         self.ensure_layout()
         rows = []
         for done in self.out_dir.glob("*.done"):
@@ -1400,7 +2051,9 @@ class VM:
                 rows.append({
                     "job": done.stem,
                     "time": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
-                    "exit_code": int(code) if code.lstrip("-").isdigit() else code,
+                    # isdigit() 对全角/阿拉伯数字也返回 True，int('１２')==12
+                    # 会把污染值静默转成正常退出码；只接受 ASCII 十进制。
+                    "exit_code": int(code) if re.fullmatch(r"-?[0-9]+", code) and len(code) <= 20 else code,
                     "preview": out,
                     "mtime": stat.st_mtime,
                 })
@@ -1421,14 +2074,22 @@ class VM:
         """
         self.ensure_layout()
         # head/tail 走负切片会得到"除末尾 N 个外的全部"，与"取前/后 N 个字符"相反。
-        head = self._nonneg(head, "head", integer=True)
-        tail = self._nonneg(tail, "tail", integer=True)
+        # head/tail 是字符数切片，超过输出本身长度没有意义；设一个宽松上限
+        # 防止 10**400 这类值传到切片逻辑（total_chars 计算仍正确，但意图可疑）。
+        head = self._nonneg(head, "head", integer=True, maximum=2 ** 31 - 1)
+        tail = self._nonneg(tail, "tail", integer=True, maximum=2 ** 31 - 1)
         # job 名来自用户输入：'../secret' 会 glob 到 out/ 之外的文件，再拼回 out/
         # 读不到内容却返回一个假 job，极易误导排查。先收敛成简单前缀。
         job = self._safe_child_name(job, "job")
         # 直接拼 * 会被当成通配符（如 j2026* 命中一堆任务），先转义
-        matches = sorted(self.out_dir.glob(_glob.escape(job) + "*"),
-                         key=lambda p: p.stat().st_mtime, reverse=True)
+        def _mtime(p):
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0  # 并发清理删掉了文件，排到最后
+
+        matches = [p for p in self.out_dir.glob(_glob.escape(job) + "*") if p.is_file()]
+        matches.sort(key=_mtime, reverse=True)
         # 精确 job 名优先于前缀：result('j1') 不能因为 j10 更新就错读 j10 的输出。
         exact = [p for p in matches if p.stem == job]
         pool = exact or matches
@@ -1444,9 +2105,16 @@ class VM:
         log = self.out_dir / (stem + ".txt")
         code = None
         if done.is_file():
-            raw = done.read_text(encoding="utf-8-sig", errors="replace").strip()
-            code = int(raw) if raw.lstrip("-").isdigit() else raw
-        out = log.read_text(encoding="utf-8-sig", errors="replace") if log.is_file() else ""
+            try:
+                raw = done.read_text(encoding="utf-8-sig", errors="replace").strip()
+                # ASCII-only：避免 int('１２') 把污染值静默转成退出码（isdigit 也认全角）。
+                code = int(raw) if re.fullmatch(r"-?[0-9]+", raw) and len(raw) <= 20 else raw
+            except OSError:
+                code = None
+        try:
+            out = log.read_text(encoding="utf-8-sig", errors="replace") if log.is_file() else ""
+        except OSError:
+            out = ""
         total = len(out)
         truncated = False
         if head or tail:
@@ -1476,12 +2144,24 @@ class VM:
         绝不碰 in/（可能正在排队）和 run/（可能正在执行）。
         """
         self.ensure_layout()
+        # hours=0 是合法语义（清理所有过期项，包括刚刚完成的），所以走 _nonneg
+        # 再单独加上限，而不是要求 > 0 的 _safe_timeout。
         hours = self._nonneg(hours, "hours")
-        keep = self._nonneg(keep, "keep", integer=True)
+        if hours > 24 * 365 * 100:
+            raise VMError(f"hours 不能超过 {24 * 365 * 100} 小时，实际 {hours}")
+        keep = self._safe_int(keep, "keep", minimum=0, maximum=100000)
+        dry_run = _as_bool(dry_run, False)
         cutoff = time.time() - hours * 3600
         # 最近 keep 个 job 要保留（按 .done 时间倒序）
         recent = set()
-        dones = sorted(self.out_dir.glob("*.done"), key=lambda p: p.stat().st_mtime, reverse=True)
+        def _stat_mtime(p):
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        dones = sorted((p for p in self.out_dir.glob("*.done") if p.is_file()),
+                       key=_stat_mtime, reverse=True)
         for d in dones[:keep]:
             recent.add(d.stem)
 
@@ -1511,16 +2191,21 @@ class VM:
                 seen.add(p)
                 unique.append(p)
 
+        failed = []
         if not dry_run:
             for p in unique:
                 try:
                     p.unlink()
                 except Exception as e:
+                    # 旧实现只写日志仍返回 ok=true，AI 会以为清理完成，实际
+                    # 文件被占用/无权限而残留。把失败显式回给调用方。
+                    failed.append({"file": p.name, "error": str(e)})
                     self.log("清理失败:", p.name, e)
         return {
-            "ok": True,
+            "ok": not failed,
             "dry_run": dry_run,
-            "removed": len(unique),
+            "removed": len(unique) - len(failed),
+            "failed": failed,
             "files": [p.name for p in unique][:50],
             "kept_recent": len(recent),
             "hint": f"保留最近 {keep} 个任务 + {hours} 小时内的结果；in/ 与 run/ 未触碰",
@@ -1530,6 +2215,7 @@ class VM:
     # 扩展接口基础：vmrun 原生调用 / 破坏性操作确认闸门
     # ======================================================================
     def _vmrun_raw(self, *args, guest: bool = False, timeout: float = 120) -> dict:
+        timeout = self._safe_timeout(timeout, "timeout")
         """
         直接调用 vmrun 子命令，返回 {ok, rc, out}。
         guest=True 时自动注入 -gu/-gp 凭据（用于 fileExistsInGuest 等 GUEST OS 命令）。
@@ -1539,38 +2225,56 @@ class VM:
             raise VMError(f"找不到 vmrun：{exe}（可设置 VMRUN_PATH 或加入 PATH）")
         cmd = [str(exe), "-T", "ws"]
         if guest:
-            g = self.cfg.get("guest") or {}
+            raw_g = self.cfg.get("guest")
+            g = raw_g if isinstance(raw_g, dict) else {}
             if not (g.get("user") and g.get("password")):
                 raise VMError("此操作需要 guest 凭据，请在 config.json 填 guest.user/password")
             cmd += ["-gu", g["user"], "-gp", g["password"]]
         cmd += [str(a) for a in args]
-        self.log("vmrun:", " ".join(str(a) for a in args))
+        # 日志同样可能落到终端/文件：对 guest 密码做脱敏，避免参数里
+        # 显式带了凭据时被 verbose 记录。
+        log_args = " ".join(str(a) for a in args)
+        raw_g = self.cfg.get("guest")
+        if isinstance(raw_g, dict) and isinstance(raw_g.get("password"), str) \
+                and raw_g["password"]:
+            log_args = log_args.replace(raw_g["password"], "***")
+        self.log("vmrun:", log_args)
         try:
             p = subprocess.run(cmd, capture_output=True, text=True,
                                errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
-            return {"ok": False, "rc": -1, "out": f"vmrun 超时（{timeout}s）: {' '.join(map(str, args))}"}
+            return {"ok": False, "rc": -1,
+                    "out": self._redact(f"vmrun 超时（{timeout}s）: {' '.join(map(str, args))}")}
         out = ((p.stdout or "") + (p.stderr or "")).strip()
         rc = p.returncode
         if rc > 2 ** 31:  # Windows 上 vmrun 把 -1 报成无符号 4294967295，转回有符号
             rc -= 2 ** 32
-        return {"ok": p.returncode == 0, "rc": rc, "out": out}
+        # vmrun 的报错常把 `-gp <密码>` 原样回显（如认证失败）；这个 out 会作为
+        # raw 被 guest_file/process/variable/portforward/device 等一大批工具回给
+        # MCP。统一在出口脱敏，避免明文密码沿响应链泄露。
+        return {"ok": p.returncode == 0, "rc": rc, "out": self._redact(out)}
 
-    @staticmethod
-    def _require_confirm(would_do: str, confirm: bool) -> dict | None:
+    def _require_confirm(self, would_do: str, confirm: bool) -> dict | None:
         """
         破坏性操作的确认闸门：未确认时返回预览 dict，调用方应直接返回它；
         确认后返回 None 表示放行。保护用户环境不被误操作毁掉。
 
         直接调用 VM 类时 confirm 常以字符串传入：bool("false") 是 True，
         旧实现会把"false"当成确认，悄悄执行删除/回滚。这里统一用 _as_bool 解析。
+
+        would_do 可能内嵌用户提供的文本（变量名、快照名、写变量的值、路径等）。
+        若这段文本恰好等于配置中的凭据（例如把 guest 密码写进 VM 变量），预览
+        会沿 MCP 响应明文回显。这里在出口统一 _redact，与结果出口同一真相源。
         """
         if _as_bool(confirm, False):
             return None
+        # 非字符串（误传）先安全转字符串，再脱敏，避免 format 抛栈。
+        raw = would_do if isinstance(would_do, str) else str(would_do)
+        safe = self._redact(raw)
         return {
             "ok": False, "preview": True,
-            "message": f"[预览] 将要执行破坏性操作：{would_do}\n确认请传 confirm=true。",
-            "would_do": would_do,
+            "message": f"[预览] 将要执行破坏性操作：{safe}\n确认请传 confirm=true。",
+            "would_do": safe,
         }
 
     # ======================================================================
@@ -1581,13 +2285,13 @@ class VM:
         return {"ok": r["ok"], "raw": r["out"]}
 
     def snapshot_create(self, name: str) -> dict:
-        if not name or not name.strip():
-            raise VMError("快照名不能为空")
+        name = self._safe_vmrun_arg(name, "快照名")
         r = self._vmrun_raw("snapshot", self.cfg["vmx"], name)
         return {"ok": r["ok"], "name": name, "raw": r["out"],
                 "message": "快照已创建" if r["ok"] else f"创建失败：{r['out']}"}
 
     def snapshot_revert(self, name: str, confirm: bool = False) -> dict:
+        name = self._safe_vmrun_arg(name, "快照名")
         gate = self._require_confirm(f"回滚虚拟机到快照「{name}」（当前未保存状态将丢失）", confirm)
         if gate:
             return gate
@@ -1597,6 +2301,7 @@ class VM:
 
     def snapshot_delete(self, name: str, confirm: bool = False,
                         and_children: bool = False) -> dict:
+        name = self._safe_vmrun_arg(name, "快照名")
         gate = self._require_confirm(f"删除快照「{name}」" + ("及其子快照" if and_children else ""), confirm)
         if gate:
             return gate
@@ -1610,23 +2315,38 @@ class VM:
     # 电源扩展：pause / unpause
     # ======================================================================
     def pause(self, resume: bool = False) -> dict:
-        action = "unpause" if resume else "pause"
+        action = "unpause" if _as_bool(resume, False) else "pause"
         r = self._vmrun_raw(action, self.cfg["vmx"])
         return {"ok": r["ok"], "action": action, "raw": r["out"]}
 
     # ======================================================================
     # 客户机文件 / 目录（vmrun 原生，走 guest 凭据，不经共享盘）
     # ======================================================================
+    def _guest_exists(self, command: str, path: str) -> dict:
+        """统一处理 vmrun 的 exists 类查询：把「不存在」和「查询失败」分开。"""
+        r = self._vmrun_raw(command, self.cfg["vmx"], path, guest=True)
+        rc = r["rc"]
+        # vmrun: 存在 rc=0；不存在 rc=127；其他 rc（凭据错/VM 未运行/超时）
+        # 旧实现一律当成"不存在"，AI 会据此做出错误判断甚至删文件。
+        if rc == 0:
+            return {"ok": True, "exists": True, "path": path, "rc": rc}
+        if rc == 127:
+            return {"ok": True, "exists": False, "path": path, "rc": rc}
+        return {"ok": False, "exists": None, "path": path, "rc": rc,
+                "raw": r["out"],
+                "error": f"无法确认「{path}」是否存在：vmrun 返回 {rc}"
+                         f"（{r['out'].strip() or '无输出'}）"}
+
     def guest_file_exists(self, path: str) -> dict:
-        r = self._vmrun_raw("fileExistsInGuest", self.cfg["vmx"], path, guest=True)
-        # vmrun: 存在 rc=0 "The file exists."；不存在 rc=127 "The file does not exist."
-        return {"ok": True, "exists": r["rc"] == 0, "path": path, "rc": r["rc"]}
+        return self._guest_exists("fileExistsInGuest",
+                                  self._safe_text(path, "path", max_len=4096))
 
     def guest_dir_exists(self, path: str) -> dict:
-        r = self._vmrun_raw("directoryExistsInGuest", self.cfg["vmx"], path, guest=True)
-        return {"ok": True, "exists": r["rc"] == 0, "path": path, "rc": r["rc"]}
+        return self._guest_exists("directoryExistsInGuest",
+                                  self._safe_text(path, "path", max_len=4096))
 
     def guest_list_dir(self, path: str) -> dict:
+        path = self._safe_text(path, "path", max_len=4096)
         r = self._vmrun_raw("listDirectoryInGuest", self.cfg["vmx"], path, guest=True)
         lines = [ln for ln in r["out"].splitlines() if ln.strip()]
         if lines and lines[0].lower().startswith("directory list:"):
@@ -1635,6 +2355,8 @@ class VM:
 
     def guest_copy_to(self, local_path: str, guest_path: str, confirm: bool = False) -> dict:
         """主机 → 客户机（会覆盖同名文件，默认只返回预览，需 confirm=True 才执行）。"""
+        local_path = self._safe_text(local_path, "local_path", max_len=4096)
+        guest_path = self._safe_text(guest_path, "guest_path", max_len=4096)
         src = Path(local_path)
         if not src.is_file():
             raise VMError(f"本地文件不存在：{src}")
@@ -1647,6 +2369,8 @@ class VM:
 
     def guest_copy_from(self, guest_path: str, local_path: str, confirm: bool = False) -> dict:
         """客户机 → 主机（主机侧同名文件会被覆盖，默认只返回预览）。"""
+        guest_path = self._safe_text(guest_path, "guest_path", max_len=4096)
+        local_path = self._safe_text(local_path, "local_path", max_len=4096)
         gate = self._require_confirm(f"复制客户机 {guest_path} → 主机 {local_path}（可能覆盖）", confirm)
         if gate:
             return gate
@@ -1654,10 +2378,17 @@ class VM:
         dst.parent.mkdir(parents=True, exist_ok=True)
         r = self._vmrun_raw("copyFileFromGuestToHost", self.cfg["vmx"],
                             guest_path, str(dst), guest=True, timeout=180)
+        size = None
+        if dst.is_file():
+            try:
+                size = dst.stat().st_size
+            except OSError:
+                size = None
         return {"ok": r["ok"], "guest": guest_path, "local": str(dst), "raw": r["out"],
-                "size": dst.stat().st_size if dst.is_file() else None}
+                "size": size}
 
     def guest_file_delete(self, path: str, confirm: bool = False) -> dict:
+        path = self._safe_text(path, "path", max_len=4096)
         gate = self._require_confirm(f"删除客户机文件 {path}", confirm)
         if gate:
             return gate
@@ -1665,6 +2396,7 @@ class VM:
         return {"ok": r["ok"], "path": path, "raw": r["out"]}
 
     def guest_mkdir(self, path: str, confirm: bool = False) -> dict:
+        path = self._safe_text(path, "path", max_len=4096)
         gate = self._require_confirm(f"在客户机创建目录 {path}", confirm)
         if gate:
             return gate
@@ -1672,6 +2404,7 @@ class VM:
         return {"ok": r["ok"], "path": path, "raw": r["out"]}
 
     def guest_rmdir(self, path: str, confirm: bool = False) -> dict:
+        path = self._safe_text(path, "path", max_len=4096)
         gate = self._require_confirm(f"删除客户机目录 {path}（需为空）", confirm)
         if gate:
             return gate
@@ -1679,6 +2412,8 @@ class VM:
         return {"ok": r["ok"], "path": path, "raw": r["out"]}
 
     def guest_rename(self, old: str, new: str, confirm: bool = False) -> dict:
+        old = self._safe_text(old, "old", max_len=4096)
+        new = self._safe_text(new, "new", max_len=4096)
         gate = self._require_confirm(f"客户机重命名 {old} → {new}", confirm)
         if gate:
             return gate
@@ -1692,14 +2427,18 @@ class VM:
         r = self._vmrun_raw("listProcessesInGuest", self.cfg["vmx"], guest=True)
         procs = []
         for ln in r["out"].splitlines():
-            m = re.match(r"pid=(\d+),\s*owner=(.*?),\s*cmd=(.*)", ln.strip())
+            # 用 [0-9] 而非 \d：\d 会匹配全角/阿拉伯数字，int('１２３')=123 会
+            # 把畸形 PID 静默转成整数，与 MCP/CLI 的 ASCII-only 口径不一致。
+            m = re.match(r"pid=([0-9]+),\s*owner=(.*?),\s*cmd=(.*)", ln.strip())
             if m:
                 procs.append({"pid": int(m.group(1)), "owner": m.group(2).strip(),
                               "cmd": m.group(3).strip()})
         return {"ok": r["ok"], "count": len(procs), "processes": procs, "raw": r["out"]}
 
     def guest_kill(self, pid: int, confirm: bool = False) -> dict:
-        pid = self._nonneg(pid, "pid", integer=True)
+        # Windows PID 是 32 位无符号整数；超大的十进制串（实测有人传 500 位）
+        # 对 vmrun 毫无意义，还会让命令行参数异常膨胀。收敛到 2**32-1。
+        pid = self._nonneg(pid, "pid", integer=True, maximum=2 ** 32 - 1)
         if pid == 0:
             raise VMError("pid 必须大于 0（0 是 schema 的'未提供'哨兵）")
         gate = self._require_confirm(f"结束客户机进程 PID={pid}", confirm)
@@ -1712,6 +2451,7 @@ class VM:
     # 网络 / 设备 / Tools / 变量
     # ======================================================================
     def guest_ip(self, wait: bool = False) -> dict:
+        wait = _as_bool(wait, False)
         args = ["getGuestIPAddress", self.cfg["vmx"]]
         if wait:
             args.append("-wait")
@@ -1729,11 +2469,16 @@ class VM:
                 "raw": r["out"]}
 
     def variable_read(self, name: str, scope: str = "runtimeConfig") -> dict:
+        name = self._safe_text(name, "name", max_len=256)
+        scope = self._safe_variable_scope(scope)
         r = self._vmrun_raw("readVariable", self.cfg["vmx"], scope, name)
         return {"ok": r["ok"], "name": name, "scope": scope, "value": r["out"]}
 
     def variable_write(self, name: str, value: str, scope: str = "runtimeConfig",
                        confirm: bool = False) -> dict:
+        name = self._safe_text(name, "name", max_len=256)
+        value = self._safe_text(value, "value", allow_empty=True, max_len=2048)
+        scope = self._safe_variable_scope(scope)
         gate = self._require_confirm(f"写 VM 变量 {scope}.{name} = {value}", confirm)
         if gate:
             return gate
@@ -1741,6 +2486,7 @@ class VM:
         return {"ok": r["ok"], "name": name, "scope": scope, "value": value, "raw": r["out"]}
 
     def port_forward_list(self, network: str) -> dict:
+        network = self._safe_text(network, "network", max_len=64)
         r = self._vmrun_raw("listPortForwardings", network)
         return {"ok": r["ok"], "network": network, "raw": r["out"]}
 
@@ -1749,7 +2495,11 @@ class VM:
                          confirm: bool = False) -> dict:
         proto = str(protocol or "").strip().lower()
         if proto not in ("tcp", "udp"):
-            raise VMError(f"protocol 只能是 tcp 或 udp：{protocol!r}")
+            raise VMError(f"protocol 只能是 tcp 或 udp：{_brief(protocol)}")
+        network = self._safe_text(network, "network", max_len=64)
+        guest_ip = self._safe_ipv4(guest_ip, "guest_ip")
+        description = self._safe_text(description, "description",
+                                      allow_empty=True, max_len=256)
         hp = self._safe_port(host_port, "host_port")
         gp = self._safe_port(guest_port, "guest_port")
         gate = self._require_confirm(
@@ -1766,7 +2516,8 @@ class VM:
                             confirm: bool = False) -> dict:
         proto = str(protocol or "").strip().lower()
         if proto not in ("tcp", "udp"):
-            raise VMError(f"protocol 只能是 tcp 或 udp：{protocol!r}")
+            raise VMError(f"protocol 只能是 tcp 或 udp：{_brief(protocol)}")
+        network = self._safe_text(network, "network", max_len=64)
         hp = self._safe_port(host_port, "host_port")
         gate = self._require_confirm(f"删除端口转发 {network} {proto}:{hp}", confirm)
         if gate:
@@ -1775,6 +2526,7 @@ class VM:
         return {"ok": r["ok"], "network": network, "host_port": hp, "raw": r["out"]}
 
     def device_switch(self, name: str, connect: bool = True, confirm: bool = False) -> dict:
+        name = self._safe_text(name, "name", max_len=256)
         gate = self._require_confirm(f"{'连接' if connect else '断开'}虚拟设备 {name}", confirm)
         if gate:
             return gate
@@ -1795,13 +2547,19 @@ class VM:
             return {"ok": True, "count": 0, "results": []}
         if not all(isinstance(c, str) for c in commands):
             raise VMError("commands 必须都是字符串")
+        if any(len(c) > 1024 * 1024 for c in commands):
+            raise VMError("batch 单条命令不能超过 1MB")
+        if len(commands) > 1000:
+            raise VMError("batch 一次最多 1000 条命令")
         if parallel and stop_on_error:
             # 并行模式会把所有任务先投递再统一触发，任何一条都可能已经落盘执行，
             # 无法在主机侧"遇到首个失败就阻止后续"。以前这个组合被静默忽略，
             # 用户以为有闸门，实际全部跑了——直接拒绝比假装生效安全。
             raise VMError("parallel=true 与 stop_on_error=true 不能同时使用；"
                           "需要遇错即停请用默认的顺序 batch")
-        timeout = timeout or self.cfg.get("default_timeout", 120)
+        timeout = self._safe_timeout(timeout if timeout is not None
+                                     else self.cfg.get("default_timeout", 120),
+                                     "timeout")
         t0 = time.time()
 
         if parallel:
@@ -1812,9 +2570,27 @@ class VM:
             # 并发连接会抛 ReactorAlreadyRunning（踩过坑，121s 全失败）。
             self.ensure_layout()
             jobs = []
-            for c in commands:
-                script = "$ErrorActionPreference = 'Continue'\n" + c + "\n"
-                jobs.append((c, self.submit(script)))
+
+            def rollback_pending():
+                # 前面几条已经落盘 in/，此时返回失败会让用户以为"整批没跑"，
+                # 但常驻 agent 仍会在 2 秒内拾走执行。回滚尚未触发的脚本；
+                # 已被 agent 移走的 run/ 文件不去碰。
+                for _, job in jobs:
+                    pending = self.in_dir / (job + ".ps1")
+                    try:
+                        if pending.is_file():
+                            pending.unlink()
+                    except OSError as e:
+                        self.log(f"批量投递回滚失败（{job}）：{e}；"
+                                 "该任务可能仍会被常驻 agent 执行")
+
+            try:
+                for c in commands:
+                    script = "$ErrorActionPreference = 'Continue'\n" + c + "\n"
+                    jobs.append((c, self.submit(script)))
+            except Exception:
+                rollback_pending()
+                raise
 
             triggered = False
             trigger_mode = "direct"
@@ -1832,6 +2608,18 @@ class VM:
                     self.launch()
                 except Exception as e:
                     self.log("batch parallel VNC 触发失败:", e)
+            if not triggered:
+                # 三条通道都没触发：继续 wait 只会等满超时，且 in/ 里的脚本
+                # 之后可能被 agent 捡起执行。直接回滚并明确返回"未触发"。
+                rollback_pending()
+                return {"ok": False, "count": len(commands), "succeeded": 0,
+                        "elapsed": round(time.time() - t0, 2), "parallel": True,
+                        "triggered": False,
+                        "error": "直连/常驻代理/VNC 均无法触发执行器，整批未执行；"
+                                 "已回滚尚未触发的任务脚本",
+                        "results": [{"command": c, "ok": False, "exit_code": -1,
+                                     "output": "执行器未触发", "job": job,
+                                     "mode": trigger_mode} for c, job in jobs]}
 
             settle = min(30.0, max(8.0, timeout * 0.4))
             # 与 run() 一样遵守【总预算】：逐条各等 settle 会让 N 条最坏等 N*settle。
@@ -1862,11 +2650,21 @@ class VM:
             parts = []
             for i, c in enumerate(commands):
                 # 先打标记再执行命令；下一条的标记会成为本条输出的天然终点
-                parts.append(f"Write-Output '{marker}{i}'\n{c}")
+                prefix = f"Write-Output '{marker}{i}'\n"
+                if stop_on_error:
+                    # 不能只看 $?：PowerShell 5.1 里管道后的 $? 不可靠，原生命令
+                    # 返回非零时也可能为 True（r.ps1 已踩过这个坑）。命令前清空
+                    # LASTEXITCODE，命令后同时捕获 $? 与实际退出码。
+                    prefix += "$global:LASTEXITCODE = $null\n"
+                parts.append(prefix + c)
                 if stop_on_error:
                     # throw 是终止错误，会传播到 r.ps1 的 catch 并被记为 exit=1；
                     # 后续命令与标记都不会再输出，主机据此定位真正失败的那一条。
-                    parts.append(f"if (-not $?) {{ throw '{stop_marker}' }}")
+                    parts.append(
+                        "$__vmstate = $?; $__vmcode = $global:LASTEXITCODE\n"
+                        "if (($null -ne $__vmcode -and [int]$__vmcode -ne 0) "
+                        f"-or ($null -eq $__vmcode -and -not $__vmstate)) "
+                        f"{{ throw '{stop_marker}' }}")
             script = "\n".join(parts)
             r = self.run(script, timeout=timeout)
             chunks = re.split(rf"(?m)^{marker}(\d+)\s*$", r["output"])
@@ -1914,11 +2712,16 @@ class VM:
         开机自启功能实际失效。这里改名彻底消除歧义：
         脚本文本 → _run_guest_script；已有脚本文件 → _run_guest_file。
         """
+        name = self._safe_child_name(name, "script name")
+        args = self._safe_text(args, "args", allow_empty=True, max_len=2048)
         if not self.direct_available():
             return {"ok": False, "error": "需要 direct 通道（guest 凭据）"}
         root = self.share.get("guest_root_unc") or self.share["guest_root"]
         runner = root + "\\" + name
-        cmd = f"& '{runner}'"
+        # root/name 拼接出的路径走 _ps_literal 转义：name 虽经 _safe_child_name
+        # 校验，但该文件校验不挡单引号（Windows 文件名允许），手写 '{runner}'
+        # 会被路径里的单引号提前闭合。args 是设计上要透传的 PowerShell 参数，保持原样。
+        cmd = f"& {self._ps_literal(runner)}"
         if args:
             cmd += " " + args
         rc, out = self._vmrun_direct(cmd, timeout=timeout)
@@ -1926,6 +2729,7 @@ class VM:
 
     def relax_security(self, restore: bool = False) -> dict:
         """调试机取消防护（防火墙/Defender/SmartScreen/UAC/IE ESC），可回滚。"""
+        restore = _as_bool(restore, False)
         self.ensure_layout()
         args = "-Restore" if restore else ""
         r = self._run_guest_file("relax_security.ps1", args=args, timeout=120)
@@ -1943,6 +2747,9 @@ class VM:
           3) 启动常驻代理
         全部走 direct 通道，幂等可重复执行。
         """
+        relax = _as_bool(relax, True)
+        install_http = _as_bool(install_http, True)
+        install_agent = _as_bool(install_agent, True)
         steps = []
         self.ensure_layout()
         if not self.direct_available():
@@ -1972,6 +2779,10 @@ class VM:
                     launcher_name: str | None = None, no_map: bool = False,
                     no_trust: bool = False, no_shortcuts: bool = False,
                     no_verify: bool = False) -> dict:
+        no_map = _as_bool(no_map, False)
+        no_trust = _as_bool(no_trust, False)
+        no_shortcuts = _as_bool(no_shortcuts, False)
+        no_verify = _as_bool(no_verify, False)
         """
         让共享主机 D: 上的调试工具在客户机里全部可用（一键、幂等、可回滚）。
 
@@ -1985,11 +2796,16 @@ class VM:
 
         action: setup / verify / list / unmap。
         """
+        action = self._safe_action(action, "action")
+        if action not in ("setup", "verify", "list", "unmap"):
+            raise VMError(f"setup_tools 的 action 必须是 setup/verify/list/unmap，实际 {action!r}")
         self.ensure_layout()
         if not self.direct_available():
             return {"ok": False, "error": "一键配置需要 direct 通道（guest 凭据）"}
         rel = tools_relative or "Program Files"
         name = launcher_name or "调试工具"
+        rel = self._safe_text(rel, "tools_relative", max_len=512)
+        name = self._safe_text(name, "launcher_name", max_len=256)
         report_path = self.host_root / "tools_report.json"
         # 客户机 UNC 路径 -> 共享盘；vmrun 独立 session 里 Z: 不可见，必须用 UNC
         share_unc_report = (self.share.get("guest_root_unc") or self.share["guest_root"]) + chr(92) + "tools_report.json"
@@ -2064,12 +2880,16 @@ class VM:
             "vmcli_available": bool(cli),
             "rest_base": rest.base,
             "rest_available": probe.get("ok", False),
-            "rest_note": probe.get("error", ""),
+            # REST 错误信息可能含 Basic Auth 凭据或 URL 里的 token；脱敏后返回。
+            "rest_note": self._redact(probe.get("error", "")),
         }
 
     # ---- VM 生命周期（vmcli / vmrun） ----
     def vm_list(self, source: str = "all") -> dict:
         """列出虚拟机。source: vmx=按 vmx 路径扫描 / running=vmrun list / rest=REST / all=全部合并。"""
+        allowed = ("all", "vmx", "running", "rest")
+        if source not in allowed:
+            raise VMError(f"vm_list 的 source 必须是 {', '.join(allowed)} 之一，实际 {source!r}")
         results = {}
         # 1) 当前配置的 vmx
         if source in ("all", "vmx"):
@@ -2142,29 +2962,43 @@ class VM:
                             "source": "rest", "running": False}
             elif not r.get("ok"):
                 if source == "rest":
-                    return r
+                    # REST 原始错误可能含 Basic Auth 凭据；脱敏后返回。
+                    redacted = dict(r)
+                    if isinstance(redacted.get("error"), str):
+                        redacted["error"] = self._redact(redacted["error"])
+                    return redacted
                 rest_error = r.get("error", "REST 不可用")
         vms = list(results.values())
         hint = "用 vm_use(name 或 path) 切换后续工具操作的目标机"
         if rest_auto:
             hint += "（本次 REST 服务为自动拉起）"
         if rest_error:
-            hint += f"；REST 源未纳入（{rest_error[:160]}）"
+            hint += f"；REST 源未纳入（{self._redact(rest_error)[:160]}）"
         out = {"ok": True, "count": len(vms), "vms": vms,
                "active": self.cfg.get("vmx"), "hint": hint}
         if rest_error:
-            out["rest_error"] = rest_error
+            out["rest_error"] = self._redact(rest_error)
         return out
 
     def vm_use(self, target: str) -> dict:
         """切换当前操作目标 VM：按名称（模糊匹配）或完整 vmx 路径。仅影响本会话。"""
+        if target is not None and not isinstance(target, str):
+            raise VMError(f"vm_use 的 target 必须是字符串，实际 {type(target).__name__}")
         if not target:
             return {"ok": False, "error": "vm_use 需要 name 或 path"}
+        target = self._safe_text(target, "target", max_len=4096)
         # 直接给了路径
-        if target.lower().endswith(".vmx") and Path(target).is_file():
-            self.cfg["vmx"] = str(Path(target).resolve())
-            self._power_cache = None
-            return {"ok": True, "vmx": self.cfg["vmx"], "message": f"已切换到 {target}"}
+        if target.lower().endswith(".vmx"):
+            if Path(target).is_file():
+                self.cfg["vmx"] = str(Path(target).resolve())
+                self._power_cache = None
+                return {"ok": True, "vmx": self.cfg["vmx"], "message": f"已切换到 {target}"}
+            # 路径写法（.vmx 结尾）明确，但文件不存在。旧实现落进下面的名称子串匹配，
+            # 把整条路径当名字搜，给出"找不到名称含 D:\...\x.vmx 的虚拟机"这种无用提示，
+            # 用户看不出真实原因是文件被移动/删除或路径写错。
+            return {"ok": False,
+                    "error": f"vmx 路径不存在：{target}",
+                    "hint": "确认路径拼写，或先用 vm_list 查看当前已发现的虚拟机"}
         # 名称匹配：VM 名 / 文件名(stem) / 所在目录名都算（如 TrainingVM 是目录名）
         candidates = self.vm_list("all").get("vms", [])
         t = target.lower()
@@ -2187,16 +3021,49 @@ class VM:
             return {"ok": False,
                     "error": "匹配到的 VM 没有可用的本地 vmx 路径（记录可能来自 REST 但未返回 path，或 vmx 文件已不存在）",
                     "matched": named}
-        chosen = sorted(vms, key=lambda v: len(v["name"]))[0]
+        # 同一台 VM 可能同时来自 config/scan/running/REST，先按真实路径去重。
+        # 去重后仍有多台时，旧实现按"名字最短"静默挑一台，后续所有操作都会打错目标。
+        uniq = {}
+        for v in vms:
+            uniq.setdefault(str(Path(v["path"]).resolve()), v)
+        vms = list(uniq.values())
+        if len(vms) > 1:
+            return {"ok": False,
+                    "error": f"名称 '{target}' 匹配到 {len(vms)} 台虚拟机；"
+                             "请传完整 vmx 路径以免操作错目标",
+                    "candidates": [{"name": v.get("name"), "path": v["path"],
+                                    "source": v.get("source")} for v in vms]}
+        chosen = vms[0]
         self.cfg["vmx"] = str(Path(chosen["path"]).resolve())
         self._power_cache = None
         return {"ok": True, "vmx": self.cfg["vmx"], "message": f"已切换到 {chosen['name']}"}
 
     def vm_clone(self, dest_path: str, clone_type: str = "full",
-                 snapshot: str = "", clone_name: str = "") -> dict:
-        """克隆当前 VM（vmrun clone）。破坏性：需 confirm 闸门在 MCP/CLI 层控制。"""
-        ext = self._ext_import()
+                 snapshot: str = "", clone_name: str = "",
+                 confirm: bool = False) -> dict:
+        """克隆当前 VM（vmrun clone）。破坏性操作在 core 层也要求 confirm。"""
+        # 先校验参数，再请求确认：给非法参数显示"将要克隆"的预览会误导用户
+        # 确认一个根本无法执行的操作，也让错误延后到确认之后才暴露。
+        # CLI/MCP 的 enum 校验挡不住绕过上层直接调 core 的脚本；破坏性操作在
+        # 共用入口自己复核，避免非法 type 被 vmrun 当成命令参数解释。
+        if not isinstance(dest_path, str) or not dest_path.strip():
+            raise VMError("vm_clone 需要有效的 dest_path（目标 vmx 路径）")
+        if clone_type not in ("full", "linked"):
+            raise VMError(f"vm_clone 的 clone_type 必须是 full 或 linked，实际 {clone_type!r}")
+        for what, val in (("dest_path", dest_path), ("snapshot", snapshot),
+                          ("clone_name", clone_name)):
+            if not isinstance(val, str) or any(ord(ch) < 32 for ch in val):
+                raise VMError(f"vm_clone 的 {what} 必须是无控制字符的字符串")
+        gate = self._require_confirm(f"克隆虚拟机到 {dest_path}", confirm)
+        if gate:
+            return gate
         vmx = self.cfg["vmx"]
+        try:
+            if Path(dest_path).resolve() == Path(vmx).resolve():
+                raise VMError("vm_clone 的目标 vmx 不能是当前虚拟机自身")
+        except OSError as e:
+            raise VMError(f"vm_clone 无法解析目标路径：{e}") from e
+        ext = self._ext_import()
         args = ["clone", vmx, dest_path, clone_type]
         if snapshot:
             args.append(f"-snapshot={snapshot}")
@@ -2206,19 +3073,32 @@ class VM:
         return {"ok": rc == 0, "rc": rc, "dest": dest_path,
                 "clone_type": clone_type, "raw": out.strip()}
 
-    def vm_upgrade(self) -> dict:
+    def vm_upgrade(self, confirm: bool = False) -> dict:
         """升级虚拟机硬件格式（vmrun upgradeVM）。"""
+        gate = self._require_confirm("升级虚拟机硬件格式（可能影响旧版宿主兼容）", confirm)
+        if gate:
+            return gate
         rc, out = self._vmrun("upgradevm", self.cfg["vmx"], timeout=180)
         return {"ok": rc == 0, "rc": rc, "raw": out.strip()}
 
-    def vm_create(self, name: str, dir_path: str, guest_type: str = "windows9-64") -> dict:
+    def vm_create(self, name: str, dir_path: str, guest_type: str = "windows9-64",
+                  confirm: bool = False) -> dict:
         """新建虚拟机（vmcli VM Create）。"""
+        name = self._safe_text(name, "name", max_len=256)
+        dir_path = self._safe_text(dir_path, "dir_path", max_len=4096)
+        guest_type = self._safe_text(guest_type, "guest_type", max_len=64)
+        gate = self._require_confirm(f"新建虚拟机「{name}」到 {dir_path}", confirm)
+        if gate:
+            return gate
         return self.vmcli().vm_create(name, dir_path, guest_type)
 
     # ---- 硬件配置：用 action 分派，减少 MCP 工具数量 ----
     def hardware(self, group: str, action: str, **kw) -> dict:
         """统一硬件配置入口。group: chipset/disk/nic/share/serial/sata/nvme/vprobes/config。"""
-        g, a = group.lower(), action.lower()
+        # 闸门下沉到 core：即使调用方绕过 MCP/CLI 直接调用 VM.hardware 也不能
+        # 一句调用就改硬件。query 只读放行，其余动作一律要 confirm。
+        confirm = _as_bool(kw.pop("confirm", False), False)
+        g, a = self._safe_action(group, "group"), self._safe_action(action, "action")
         # 这些设置动作的数值参数必须 > 0：schema 里它们的 default=0 只是"未提供"
         # 的哨兵值，0/负数对 CPU、内存、磁盘容量都是非法配置。MCP 的非负校验只
         # 拦负数、CLI 也没有 0 校验，二者都会把 0 透传到这里，故在共用入口收口。
@@ -2230,8 +3110,9 @@ class VM:
         if need:
             raw = kw.get(need)
             try:
-                num = int(raw)
-            except (TypeError, ValueError):
+                # 严格整数：bool/全角/小数此前会被裸 int() 静默转成 1/12/1
+                num = _strict_number(raw, f"{g}/{a} 的 {need}", integer=True)
+            except (TypeError, ValueError, OverflowError):
                 raise VMError(f"{g}/{a} 的 {need} 必须是正整数：{raw!r}")
             if num <= 0:
                 raise VMError(f"{g}/{a} 的 {need} 必须 > 0（收到 {num}）")
@@ -2239,6 +3120,29 @@ class VM:
             # CLI 早有 disk_type 非负校验，MCP 的通用数值清单漏了它；在共用入口补齐。
             dtype = self._nonneg(kw.get("disk_type", 0), "disk_type", integer=True)
             kw = dict(kw, disk_type=dtype)
+        # 这些参数是路径/标签/配置键值，会被 vmcli 原样拼进命令行。
+        # MCP schema 挡不住直接调 core 的脚本：NUL 会让 subprocess 抛 ValueError
+        # 泄漏堆栈，空值/控制字符/超长会生成无效命令。在共用入口统一校验。
+        string_keys = ("label", "key", "value", "filepath", "adapter", "name", "conn_type")
+        checked = {}
+        for k in string_keys:
+            if k not in kw or kw[k] is None:
+                continue
+            # value 在 present/enabled/read/write 等动作里是布尔开关（走 _as_bool），
+            # 在 config set / nic device 等才是字符串。bool 一律放行给下游 _as_bool。
+            if k == "value" and isinstance(kw[k], bool):
+                continue
+            if isinstance(kw[k], str):
+                checked[k] = self._safe_text(kw[k], f"{g}/{a} 的 {k}",
+                                             allow_empty=(k == "value"), max_len=2048)
+            else:
+                raise VMError(f"{g}/{a} 的 {k} 必须是字符串：{kw[k]!r}")
+        if checked:
+            kw = dict(kw, **checked)
+        if a != "query":
+            gate = self._require_confirm(f"修改虚拟机硬件配置：{g}/{a}", confirm)
+            if gate:
+                return gate
         cli = self.vmcli()
         if g == "chipset":
             if a == "query": return cli.chipset_query()
@@ -2294,29 +3198,50 @@ class VM:
         return {"ok": False, "error": f"未知的硬件配置组合：group={group} action={action}"}
 
     # ---- Tools / 模板 ----
-    def tools_action(self, action: str, vmx: str | None = None) -> dict:
-        """vmcli Tools：query / install / upgrade。"""
+    def tools_action(self, action: str, vmx: str | None = None,
+                     confirm: bool = False) -> dict:
+        """vmcli Tools：query / install / upgrade。写操作在 core 层也要求 confirm。"""
+        a = self._safe_action(action, "action")
         cli = self.vmcli(vmx)
-        a = action.lower()
         if a == "query": return cli.tools_query()
+        if a in ("install", "upgrade"):
+            gate = self._require_confirm(f"执行 VMware Tools {a}", confirm)
+            if gate:
+                return gate
         if a == "install": return cli.tools_install()
         if a == "upgrade": return cli.tools_upgrade()
         return {"ok": False, "error": f"未知 Tools 操作：{action}（可选 query/install/upgrade）"}
 
     def template_action(self, action: str, **kw) -> dict:
         """模板：create(从当前 VM) / deploy(从模板)。"""
+        confirm = _as_bool(kw.pop("confirm", False), False)
+        action = self._safe_action(action, "action")
+        # 先校验参数再请求确认：给非法路径显示"将要创建/部署模板"的预览会误导用户。
+        # 路径/名称会原样拼进 vmcli 命令行。MCP schema 挡不住直接调 core 的脚本：
+        # NUL 会让 subprocess 抛 ValueError 泄漏堆栈，空路径会生成无效命令。
+        tpl_path = self._safe_text(kw.get("template_path"), "template_path", max_len=2048)
+        if action == "create":
+            name = self._safe_text(kw.get("name"), "name", max_len=256)
+        elif action == "deploy":
+            dest = kw.get("dest_path")
+            if dest is not None:
+                kw["dest_path"] = self._safe_text(dest, "dest_path", allow_empty=True, max_len=2048) or None
+        gate = self._require_confirm(f"模板操作 {action}（可能创建/覆盖虚拟机文件）", confirm)
+        if gate:
+            return gate
         cli = self.vmcli()
         if action == "create":
-            return cli.template_create(kw["template_path"], kw["name"])
+            return cli.template_create(tpl_path, name)
         if action == "deploy":
-            return cli.template_deploy(kw["template_path"], kw.get("dest_path"))
+            return cli.template_deploy(tpl_path, kw.get("dest_path"))
         return {"ok": False, "error": f"未知模板操作：{action}（可选 create/deploy）"}
 
     # ---- REST 可选后端（生命周期 / 网络 / 共享文件夹） ----
     def rest_action(self, group: str, action: str, **kw) -> dict:
         """REST 入口。group: vm/power/nic/folder/network/portforward。服务未启动会返回明确提示。"""
-        r = self.rest()
-        g, a = group.lower(), action.lower()
+        g, a = self._safe_action(group, "group"), self._safe_action(action, "action")
+        confirm = _as_bool(kw.pop("confirm", False), False)
+        # 先校验参数再请求确认：给非法 ID/协议显示"将要删除/克隆"的预览会误导用户。
         # 这些参数都会原样拼进 REST URL 的路径段。vm_id 之外，folder_id / vmnet /
         # protocol 同样可能被塞入 '/' 改变端点（实测 folder_id='a/b' 命中
         # /vms/vm-1/sharedfolders/a/b，vmnet='vmnet8/x' 命中 /vmnet/vmnet8/x/...）。
@@ -2332,6 +3257,24 @@ class VM:
                 raise VMError(f"protocol 只能是 tcp 或 udp：{kw['protocol']!r}")
             kw = dict(kw)
             kw["protocol"] = proto
+        # 其余字符串参数会进 REST body（json.dumps 编码，无 URL 注入），但
+        # 直接用 core 的脚本可能传 NUL/控制字符/非字符串，导致下游类型混乱。
+        # 只校验非空、无控制字符、长度；语义白名单交给各 REST 方法及服务端。
+        body_keys = ("name", "state", "type", "host_path")
+        checked = {}
+        for k in body_keys:
+            if k in kw and kw[k] is not None and isinstance(kw[k], str):
+                checked[k] = self._safe_text(kw[k], k, max_len=512)
+            elif k in kw and kw[k] is not None:
+                raise VMError(f"{k} 必须是字符串：{kw[k]!r}")
+        if checked:
+            kw = dict(kw, **checked)
+        r = self.rest()
+        destructive = {"delete", "clone", "create", "set", "update"}
+        if a in destructive:
+            gate = self._require_confirm(f"REST {g}/{a}（可能修改或删除虚拟机资源）", confirm)
+            if gate:
+                return gate
         if g == "vm":
             if a == "list": return r.vm_list()
             if a == "get": return r.vm_get(kw["vm_id"])

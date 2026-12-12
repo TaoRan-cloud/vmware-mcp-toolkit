@@ -1,4 +1,4 @@
-# http_install.ps1 — 在客户机安装 HTTP 备用通道常驻服务
+﻿# http_install.ps1 — 在客户机安装 HTTP 备用通道常驻服务
 # 通过 direct 通道以 UNC 路径执行。参数由同目录 http_config.json 提供。
 $ErrorActionPreference = 'Stop'
 $TaskName = 'VMMCP-HttpBridge'
@@ -20,10 +20,20 @@ try {
     $port  = [int]$cfg.port
     $token = [string]$cfg.token
     $bind  = [string]$cfg.bind_ip
+    # 配置被手工篡改时端口可能越界，生成无效防火墙规则和监听地址。
+    if ($port -lt 1 -or $port -gt 65535) { throw "http 端口非法: $port" }
+    if (-not $token) { throw 'http token 不能为空' }
+    if (-not $bind) { throw 'http bind_ip 不能为空' }
     # r.ps1 的 UNC 路径由主机侧按 guest_root_unc 下发；旧版本硬编码默认共享目录，
     # 用户改过共享路径时 @trigger@ 会找不到 r.ps1。旧配置缺失时仍回退默认值。
     $runnerPath = if ($cfg.PSObject.Properties['runner_path']) { [string]$cfg.runner_path } else { '' }
     if (-not $runnerPath) { $runnerPath = '\\vmware-host\Shared Folders\D\v\r.ps1' }
+    # 客户机脚本执行上限由主机侧按 http.timeout 推导；旧配置缺失时回退 30s，
+    # 避免单次卡死的脚本永久阻塞常驻服务。
+    $execTimeout = if ($cfg.PSObject.Properties['exec_timeout']) { [int]$cfg.exec_timeout } else { 30 }
+    # 主机侧 http.timeout 较小时会推导出 1~4 秒的上限；这里旧版硬钳到 5，
+    # 会让客户机比主机晚超时，主机先 socket timeout 拿不到 124 退出码。
+    if ($execTimeout -lt 1) { $execTimeout = 1 }
     $srcScript = Join-Path $srcRoot 'http_server.ps1'
     if (-not (Test-Path $srcScript)) { throw "缺少服务脚本: $srcScript" }
 
@@ -49,8 +59,9 @@ try {
     # r.ps1 在共享盘上（_vmrun_direct 用 UNC 执行），@trigger@ 靠它扫描 in/run/out。
     # token 加引号：含空格的 token 原先会把计划任务参数切碎，服务永远鉴权失败。
     $argStr = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $localScript + '"' +
-              ' -Port ' + $port + ' -Token "' + $token + '" -BindIP "' + $bind + '"' +
-              ' -RunnerPath "' + $runnerPath + '"'
+              ' -Port ' + $port +               ' -Token "' + $token + '" -BindIP "' + $bind + '"' +
+              ' -RunnerPath "' + $runnerPath + '"' +
+              ' -ExecTimeoutSec ' + $execTimeout
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argStr -WorkingDirectory $LocalRoot
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `

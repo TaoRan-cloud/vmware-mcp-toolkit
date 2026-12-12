@@ -1,4 +1,4 @@
-# setup_tools.ps1 — 让共享主机 D: 上的调试工具在客户机里"全部能用"（幂等，可回滚）
+﻿# setup_tools.ps1 — 让共享主机 D: 上的调试工具在客户机里"全部能用"（幂等，可回滚）
 #
 # 背景：主机把整块 D:\ 通过 VMware 共享文件夹共享进客户机。客户机里
 #   - 交互会话映射成 Z:\D\...（VMware Tools 的映射，时有时无）
@@ -43,6 +43,20 @@ $Drive = 'D:'
 $TaskName = 'VMMCP-MapShareD'
 
 function L($m) { "$(Get-Date -Format 'o') $m" | Out-File -LiteralPath (Join-Path $Root 'setup_tools.log') -Append -Encoding utf8 }
+
+# 原子写报告：主机 setup_tools() 靠 ShareReport 的 mtime 判断"本次是否更新"，
+# 直接 Out-File 会在"文件已创建但 JSON 还没写完"的窗口被主机读到半截内容
+# （json.loads 失败 → 静默丢弃本次报告）。先写同目录 .tmp 再 Move-Item 覆盖。
+function Write-ReportAtomic($Path, $Text) {
+    $tmp = $Path + '.tmp'
+    try {
+        $Text | Out-File -LiteralPath $tmp -Encoding utf8
+        Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+    } catch {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        $Text | Out-File -LiteralPath $Path -Encoding utf8
+    }
+}
 
 # ---------- 路径判定：优先 D:\，退而用 UNC ----------
 function Get-ToolsRoot {
@@ -245,7 +259,7 @@ if ($Action -eq 'unmap') {
     try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop; $s += '登录自映射任务已删除' } catch { $s += '登录自映射任务不存在' }
     $out = [pscustomobject]@{ ok = $true; action = 'unmap'; steps = $s }
     $out | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $Report -Encoding utf8
-    try { $out | ConvertTo-Json -Depth 5 | Out-File -LiteralPath $ShareReport -Encoding utf8 } catch { }
+    try { Write-ReportAtomic $ShareReport ($out | ConvertTo-Json -Depth 5) } catch { }
     $out | ConvertTo-Json -Depth 5
     exit 0
 }
@@ -274,7 +288,7 @@ $out = [pscustomobject]@{
 }
 $out | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $Report -Encoding utf8
 # 同步一份到共享盘，宿主 setup_tools() 直接读回，作为结构化返回值
-try { $out | ConvertTo-Json -Depth 6 | Out-File -LiteralPath $ShareReport -Encoding utf8 } catch { }
+try { Write-ReportAtomic $ShareReport ($out | ConvertTo-Json -Depth 6) } catch { }
 L "=== $Action done: tools=$($tools.Count) ok=$okCount fail=$($fail.Count) ==="
 
 # 输出摘要（JSON 完整版在 $Report）
